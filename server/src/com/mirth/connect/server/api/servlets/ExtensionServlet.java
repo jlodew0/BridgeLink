@@ -9,33 +9,65 @@
 
 package com.mirth.connect.server.api.servlets;
 
+import java.io.File;
+import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Properties;
 import java.util.Set;
 
 import javax.servlet.http.HttpServletRequest;
 import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.core.Context;
+import javax.ws.rs.core.MediaType;
+import javax.ws.rs.core.Response;
 import javax.ws.rs.core.Response.Status;
 import javax.ws.rs.core.SecurityContext;
 
+import org.apache.commons.io.FileUtils;
+import org.apache.commons.lang3.StringUtils;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.NullNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.mirth.connect.client.core.ControllerException;
 import com.mirth.connect.client.core.api.MirthApiException;
+import com.mirth.connect.client.core.api.RawContent;
 import com.mirth.connect.client.core.api.servlets.ExtensionServletInterface;
+import com.mirth.connect.donkey.model.channel.ConnectorProperties;
 import com.mirth.connect.model.ConnectorMetaData;
 import com.mirth.connect.model.MetaData;
+import com.mirth.connect.model.PluginClass;
 import com.mirth.connect.model.PluginMetaData;
 import com.mirth.connect.model.ServerEvent.Outcome;
+import com.mirth.connect.model.datatype.DataTypeProperties;
+import com.mirth.connect.plugins.DataTypeServerPlugin;
 import com.mirth.connect.server.api.DontCheckAuthorized;
 import com.mirth.connect.server.api.MirthServlet;
 import com.mirth.connect.server.controllers.ControllerFactory;
 import com.mirth.connect.server.controllers.ExtensionController;
 import com.mirth.connect.server.controllers.ExtensionController.InstallationResult;
+import com.mirth.connect.server.util.ConnectorPropertiesUtil;
 
 public class ExtensionServlet extends MirthServlet implements ExtensionServletInterface {
 
+    private static final String WEBADMIN_MANIFEST_PATH = "webadmin" + File.separator + "webadmin.json";
+
+    /*
+     * Manifests larger than this are served as "manifest": null instead of being read. WebAdmin's
+     * validator caps manifests at 64KB; this engine-side bound only exists to keep a pathological
+     * file from being read into memory on every listing.
+     */
+    private static final long WEBADMIN_MANIFEST_MAX_BYTES = 1024 * 1024;
+
     private static final ExtensionController extensionController = ControllerFactory.getFactory().createExtensionController();
+    private static final ObjectMapper objectMapper = new ObjectMapper();
 
     public ExtensionServlet(@Context HttpServletRequest request, @Context SecurityContext sc) {
         super(request, sc);
@@ -98,6 +130,156 @@ public class ExtensionServlet extends MirthServlet implements ExtensionServletIn
     }
 
     @Override
+    public RawContent getWebAdminManifests() {
+        /*
+         * Prefer plugin metadata when a plugin and a connector share an install path, so the
+         * entry's name matches how the extension is keyed by GET /extensions/plugins/.
+         */
+        Map<String, MetaData> metaDataByPath = new LinkedHashMap<String, MetaData>();
+        for (MetaData metaData : extensionController.getPluginMetaData().values()) {
+            metaDataByPath.putIfAbsent(metaData.getPath(), metaData);
+        }
+        for (MetaData metaData : extensionController.getConnectorMetaData().values()) {
+            metaDataByPath.putIfAbsent(metaData.getPath(), metaData);
+        }
+
+        File extensionsDir = new File(getExtensionsPath());
+        ObjectNode responseNode = objectMapper.createObjectNode();
+        ArrayNode entriesNode = responseNode.putArray("entries");
+
+        for (MetaData metaData : metaDataByPath.values()) {
+            if (!extensionController.isExtensionEnabled(metaData.getName())) {
+                continue;
+            }
+
+            File manifestFile = getGuardedWebAdminManifestFile(extensionsDir, metaData.getPath());
+            if (manifestFile == null || !manifestFile.isFile()) {
+                continue;
+            }
+
+            /*
+             * The manifest is passed through verbatim; the engine does not validate its contents.
+             * An unparseable file is served as "manifest": null.
+             */
+            JsonNode manifestNode;
+            try {
+                if (manifestFile.length() > WEBADMIN_MANIFEST_MAX_BYTES) {
+                    manifestNode = NullNode.getInstance();
+                } else {
+                    manifestNode = objectMapper.readTree(FileUtils.readFileToString(manifestFile, StandardCharsets.UTF_8));
+                    if (manifestNode == null || manifestNode.isMissingNode()) {
+                        manifestNode = NullNode.getInstance();
+                    }
+                }
+            } catch (IOException e) {
+                manifestNode = NullNode.getInstance();
+            }
+
+            ObjectNode entryNode = entriesNode.addObject();
+            entryNode.put("name", metaData.getName());
+            entryNode.put("path", metaData.getPath());
+            entryNode.put("version", metaData.getPluginVersion());
+            entryNode.set("manifest", manifestNode);
+        }
+
+        try {
+            return new RawContent(objectMapper.writeValueAsString(responseNode));
+        } catch (IOException e) {
+            throw new MirthApiException(e);
+        }
+    }
+
+    @Override
+    public Response getWebAdminConnectorDefaults(String extensionName, String transportName) {
+        MetaData extension = extensionController.getPluginMetaData().get(extensionName);
+        if (extension == null) {
+            extension = extensionController.getConnectorMetaData().get(extensionName);
+        }
+        if (extension == null || !extensionController.isExtensionEnabled(extension.getName())) {
+            throw new MirthApiException(Status.NOT_FOUND);
+        }
+
+        File manifestFile = getGuardedWebAdminManifestFile(new File(getExtensionsPath()), extension.getPath());
+        if (manifestFile == null || !manifestFile.isFile()) {
+            throw new MirthApiException(Status.NOT_FOUND);
+        }
+
+        // The transport must be declared by the named extension itself
+        ConnectorMetaData connectorMetaData = extensionController.getConnectorMetaDataByTransportName(transportName);
+        if (connectorMetaData == null || !Objects.equals(connectorMetaData.getPath(), extension.getPath())) {
+            throw new MirthApiException(Status.NOT_FOUND);
+        }
+        /*
+         * A connector's enabled flag is separate from its plugin's, and the launcher skips a
+         * disabled connector's jars, so without this check the class lookup below fails with a 500.
+         */
+        if (!extensionController.isExtensionEnabled(connectorMetaData.getName())) {
+            throw new MirthApiException(Status.NOT_FOUND);
+        }
+
+        try {
+            Class<?> sharedClass = Class.forName(connectorMetaData.getSharedClassName());
+            if (!ConnectorProperties.class.isAssignableFrom(sharedClass)) {
+                throw new MirthApiException(Status.NOT_FOUND);
+            }
+            ConnectorProperties instance = (ConnectorProperties) sharedClass.getDeclaredConstructor().newInstance();
+            /*
+             * The explicit media type pins the response to application/xml even when the client
+             * sent Accept: application/json (which the method's Produces admits to avoid a 406).
+             */
+            RawContent body = new RawContent(ConnectorPropertiesUtil.toConnectorPropertiesXml(instance));
+            return Response.ok(body, MediaType.APPLICATION_XML_TYPE).build();
+        } catch (MirthApiException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new MirthApiException(e);
+        }
+    }
+
+    @Override
+    public Response getWebAdminDataTypeDefaults(String extensionName, String dataTypeName) {
+        MetaData extension = extensionController.getPluginMetaData().get(extensionName);
+        if (extension == null) {
+            extension = extensionController.getConnectorMetaData().get(extensionName);
+        }
+        if (extension == null || !extensionController.isExtensionEnabled(extension.getName())) {
+            throw new MirthApiException(Status.NOT_FOUND);
+        }
+
+        File manifestFile = getGuardedWebAdminManifestFile(new File(getExtensionsPath()), extension.getPath());
+        if (manifestFile == null || !manifestFile.isFile()) {
+            throw new MirthApiException(Status.NOT_FOUND);
+        }
+
+        /*
+         * The data type must be declared by the named extension itself: the loaded plugin's class
+         * must be one of the extension's registered server classes. Only the already-loaded plugin
+         * instance is used — never a caller-supplied class name.
+         */
+        DataTypeServerPlugin dataTypePlugin = extensionController.getDataTypePlugins().get(dataTypeName);
+        if (dataTypePlugin == null || !declaresServerClass(extension, dataTypePlugin.getClass().getName())) {
+            throw new MirthApiException(Status.NOT_FOUND);
+        }
+
+        try {
+            DataTypeProperties properties = dataTypePlugin.getDefaultProperties();
+            if (properties == null) {
+                throw new MirthApiException(Status.NOT_FOUND);
+            }
+            /*
+             * The explicit media type pins the response to application/xml even when the client
+             * sent Accept: application/json (which the method's Produces admits to avoid a 406).
+             */
+            RawContent body = new RawContent(ConnectorPropertiesUtil.toRetaggedXml(properties, "dataTypeProperties"));
+            return Response.ok(body, MediaType.APPLICATION_XML_TYPE).build();
+        } catch (MirthApiException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new MirthApiException(e);
+        }
+    }
+
+    @Override
     public boolean isExtensionEnabled(String extensionName) {
         return extensionController.isExtensionEnabled(extensionName);
     }
@@ -135,5 +317,48 @@ public class ExtensionServlet extends MirthServlet implements ExtensionServletIn
         } catch (ControllerException e) {
             throw new MirthApiException(e);
         }
+    }
+
+    protected String getExtensionsPath() {
+        return ExtensionController.getExtensionsPath();
+    }
+
+    /**
+     * Resolves an extension's webadmin manifest file, guarding against paths that traverse outside
+     * the extensions directory. Returns null when the resolved file escapes the directory.
+     */
+    private File getGuardedWebAdminManifestFile(File extensionsDir, String extensionPath) {
+        if (StringUtils.isBlank(extensionPath)) {
+            return null;
+        }
+        try {
+            String canonicalExtensionsDir = extensionsDir.getCanonicalPath();
+            File manifestFile = new File(new File(extensionsDir, extensionPath), WEBADMIN_MANIFEST_PATH);
+            if (!manifestFile.getCanonicalPath().startsWith(canonicalExtensionsDir + File.separator)) {
+                return null;
+            }
+            return manifestFile;
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    /**
+     * Whether the extension's plugin metadata declares the given class as one of its server
+     * classes. Connector-only extensions declare no server plugin classes.
+     */
+    private boolean declaresServerClass(MetaData extension, String className) {
+        if (!(extension instanceof PluginMetaData)) {
+            return false;
+        }
+        List<PluginClass> serverClasses = ((PluginMetaData) extension).getServerClasses();
+        if (serverClasses != null) {
+            for (PluginClass serverClass : serverClasses) {
+                if (serverClass != null && Objects.equals(serverClass.getName(), className)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 }

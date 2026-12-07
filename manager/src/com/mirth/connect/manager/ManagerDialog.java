@@ -102,7 +102,7 @@ public class ManagerDialog extends JDialog {
         databaseUrls.put("postgres", "jdbc:postgresql://localhost:5432/mirthdb");
         databaseUrls.put("mysql", "jdbc:mysql://localhost:3306/mirthdb");
         databaseUrls.put("oracle", "jdbc:oracle:thin:@localhost:1521:DB");
-        databaseUrls.put("sqlserver", "jdbc:jtds:sqlserver://localhost:1433/mirthdb");
+        databaseUrls.put("sqlserver", "jdbc:sqlserver://localhost:1433;databaseName=mirthdb");
 
         // Remove the service tab if it's not supported
         if (!serviceController.isShowServiceTab()) {
@@ -515,7 +515,7 @@ public class ManagerDialog extends JDialog {
     }
 
     private void viewFileButtonActionPerformed(ActionEvent evt) {
-        managerController.openLogFile(managerController.getLog4jProperties().getString(com.mirth.connect.manager.ManagerConstants.DIR_LOGS) + System.getProperty("file.separator") + (String) serverLogFiles.getSelectedValue());
+        managerController.openLogFile(managerController.getLogPath() + System.getProperty("file.separator") + (String) serverLogFiles.getSelectedValue());
     }
 
     private void restartButtonActionPerformed(ActionEvent evt) {
@@ -639,7 +639,7 @@ public class ManagerDialog extends JDialog {
     }
 
     private void refreshLogs() {
-        String logPath = managerController.getLog4jProperties().getString(com.mirth.connect.manager.ManagerConstants.DIR_LOGS);
+        String logPath = managerController.getLogPath();
         serverLogFiles.setListData(managerController.getLogFiles(logPath).toArray());
     }
 

@@ -4,6 +4,25 @@
 		<property name="donkey.setup" value="${donkey}/setup" />
 		<property name="server.setup" value="${server}/setup" />
 		<property name="server.build" value="${server}/build" />
+
+		<!-- D-03 (IRT-1489, Phase 24): embedded Derby 10.17 (v63 classfiles) cannot load on
+		     JDK 17 (max v61). test-matrix.yml passes -Dexclude.derby.tests=true explicitly on
+		     the JDK-17 CI leg (a command-line -D always wins - Ant never overwrites an
+		     already-set property); this local self-gate additionally sets it for a bare local
+		     JDK-17 invocation of this file. value/else give it a definite true/false always,
+		     which the derived exclude-list condition below needs (istrue errors on a truly
+		     unset property). server.derby.test.excludes carries the server test classes that load
+		     embedded Derby directly: MapUtilTest and DefaultUserControllerTest, empirically
+		     finalized in 24-03-SUMMARY.md, EventSearchDerbyTest and AdminSeedDerbyTest (all four under
+		     com/mirth/connect/server/**,
+		     so only test-run and test-run-group-a actually collect them; test-run-group-b
+		     already excludes all of com/mirth/connect/server/** via server.shard.pattern). -->
+		<condition property="exclude.derby.tests" value="true" else="false">
+			<equals arg1="${ant.java.version}" arg2="17" />
+		</condition>
+		<condition property="server.derby.test.excludes" value="**/MapUtilTest.class,**/DefaultUserControllerTest.class,**/EventSearchDerbyTest.class,**/AdminSeedDerbyTest.class" else="">
+			<istrue value="${exclude.derby.tests}" />
+		</condition>
 	</target>
 	
 	<!-- Donkey -->
@@ -26,6 +45,11 @@
 	</target>
 	
 	<!-- WebAdmin -->
+	<!--
+		The legacy webadmin war is unsupported and is no longer part of the default build (IRT-1765).
+		The browser-based console is the separate BridgeLink Web Administrator. This target is kept
+		so the module can still be built on demand, but nothing depends on it.
+	-->
 	<target name="build-webadmin" depends="init">
 		<ant antfile="${webadmin}/build.xml" dir="${webadmin}" target="dist"/>
 		<copy file="${webadmin}/dist/webadmin.war" todir="${server.build}/webapps" />
@@ -120,11 +144,11 @@
 		</copy>
 	</target>
 
-	<target name="build" depends="build-manager, build-cli, build-webadmin">
+	<target name="build" depends="build-manager, build-cli">
 		<ant antfile="${server}/build.xml" dir="${server}" target="create-setup">
 			<property name="version" value="${version}" />
 		</ant>
-		
+
 		<copy todir="${server.build}/extensions/">
 			<fileset dir="${server.setup}/extensions/" />
 		</copy>
@@ -132,11 +156,22 @@
 		<copy todir="${server.build}/client-lib">
 			<fileset dir="${server.setup}/client-lib" />
 		</copy>
-		
+
+		<!-- Skip when -Dskip.build.tests=true (CI test-matrix workflow runs test-run-and-aggregate
+		     as its own explicit step; without this guard the build target's antcall would run the
+		     full suite a second time and, since Plan 16-03 wired failureproperty/<fail> into the
+		     junit targets, a single failing test would abort the build step before the dedicated
+		     test step ever runs). Default (no property set) preserves existing behavior for
+		     build_bridgelink.yml and any other caller. antcall itself has no if/unless attribute
+		     (Ant limitation), so the guard lives on the wrapper target instead. -->
+		<antcall target="build-run-tests" />
+	</target>
+
+	<target name="build-run-tests" unless="skip.build.tests">
 		<antcall target="test-run" />
 	</target>
 
-	<target name="dist" depends="build-manager, build-cli, build-webadmin">
+	<target name="dist" depends="build-manager, build-cli">
 		<echo>Application version: ${version}</echo>
 
 		<ant antfile="${server}/build.xml" dir="${server}" target="create-dist">
@@ -160,7 +195,7 @@
 		</header>
 
 		<header headerFile="${server}/license-header.txt">
-			<fileset dir="${client}" includes="**/*.java" excludes="src/com/mirth/connect/client/ui/BareBonesBrowserLaunch.java src/com/mirth/connect/client/ui/BeanBinder.java src/com/mirth/connect/client/ui/OSXAdapter.java src/org/**/*.java" />
+			<fileset dir="${client}" includes="**/*.java" excludes="manual-checks/** src/com/mirth/connect/client/ui/BareBonesBrowserLaunch.java src/com/mirth/connect/client/ui/BeanBinder.java src/com/mirth/connect/client/ui/OSXAdapter.java src/org/**/*.java" />
 		</header>
 		
 		<header headerFile="${server}/license-header.txt">
@@ -180,12 +215,379 @@
 		</header>
 	</target>
 
-	<target name="test-run" depends="init">
-		<ant antfile="${donkey}/build.xml" dir="${donkey}" target="test-run"/>
-		<ant antfile="${server}/build.xml" dir="${server}" target="test-run"/>
+	<target name="test-extensions-init" depends="init" description="Copy testlib JARs into custom extension testlib dirs (gitignored)">
+		<mkdir dir="${custom-extensions}/dynamic-lookup-gateway/testlib"/>
+		<mkdir dir="${custom-extensions}/message-trends/testlib"/>
+		<copy todir="${custom-extensions}/dynamic-lookup-gateway/testlib" failonerror="false">
+			<fileset dir="${server}/testlib" includes="*.jar"/>
+		</copy>
+		<copy todir="${custom-extensions}/message-trends/testlib" failonerror="false">
+			<fileset dir="${server}/testlib" includes="*.jar"/>
+		</copy>
+	</target>
+
+	<target name="test-run" depends="init, test-extensions-init">
+		<!-- test-run assumes a completed build (server tests need server/classes), so
+		     donkey does not need to clean and recompile what that build just produced. -->
+		<ant antfile="${donkey}/build.xml" dir="${donkey}" target="test-run">
+			<property name="skip.recompile" value="true"/>
+		</ant>
+		<ant antfile="${server}/build.xml" dir="${server}" target="test-run">
+			<property name="server.test.excludes" value="${server.derby.test.excludes}"/>
+		</ant>
 		<ant antfile="${client}/ant-build.xml" dir="${client}" target="test-run"/>
 		<ant antfile="${cli}/build.xml" dir="${cli}" target="test-run"/>
+		<ant antfile="build.xml" dir="${custom-extensions}/dynamic-lookup-gateway" target="test-run"/>
+		<ant antfile="build.xml" dir="${custom-extensions}/message-trends" target="test-run"/>
 	</target>
+
+	<target name="test-run-and-aggregate" depends="test-run" description="Run all tests and aggregate reports">
+		<antcall target="aggregate-test-reports"/>
+	</target>
+
+	<!-- CI shard targets (IRT-1932): split test-run across two parallel jobs. Group A pairs
+	     donkey with the com.mirth.connect.server.* slice of the server suite (~37% of its
+	     runtime), group B runs the rest of the server suite plus the small modules. The same
+	     pattern is group A's includes and group B's excludes, so the union is always the full
+	     suite and the intersection is always empty. test-run stays the unsharded whole (used
+	     locally and by the nightly leg). -->
+	<property name="server.shard.pattern" value="com/mirth/connect/server/**/*Test.class" />
+
+	<target name="test-run-group-a" depends="init">
+		<ant antfile="${donkey}/build.xml" dir="${donkey}" target="test-run">
+			<property name="skip.recompile" value="true"/>
+		</ant>
+		<ant antfile="${server}/build.xml" dir="${server}" target="test-run">
+			<property name="server.test.includes" value="${server.shard.pattern}"/>
+			<property name="server.test.excludes" value="${server.derby.test.excludes}"/>
+		</ant>
+	</target>
+
+	<target name="test-run-group-b" depends="init, test-extensions-init">
+		<ant antfile="${server}/build.xml" dir="${server}" target="test-run">
+			<property name="server.test.excludes" value="${server.shard.pattern}"/>
+		</ant>
+		<ant antfile="${client}/ant-build.xml" dir="${client}" target="test-run"/>
+		<ant antfile="${cli}/build.xml" dir="${cli}" target="test-run"/>
+		<ant antfile="build.xml" dir="${custom-extensions}/dynamic-lookup-gateway" target="test-run"/>
+		<ant antfile="build.xml" dir="${custom-extensions}/message-trends" target="test-run"/>
+	</target>
+
+	<target name="test-run-group-a-and-aggregate" depends="test-run-group-a" description="Run shard A tests and aggregate their reports">
+		<antcall target="aggregate-test-reports"/>
+	</target>
+
+	<target name="test-run-group-b-and-aggregate" depends="test-run-group-b" description="Run shard B tests and aggregate their reports">
+		<antcall target="aggregate-test-reports"/>
+	</target>
+
+	<!-- ========================================================================= -->
+	<!-- Aggregated Test Reporting                                                 -->
+	<!-- ========================================================================= -->
+
+	<target name="clean-aggregate-reports" depends="init" description="Clean aggregated test reports">
+		<property name="aggregate.dir" value="${basedir}/../aggregate-reports"/>
+		<delete dir="${aggregate.dir}"/>
+		<echo message="Aggregated reports cleaned"/>
+	</target>
+
+	<target name="aggregate-init" depends="init">
+		<!-- Aggregated report directories -->
+		<property name="aggregate.dir" value="${basedir}/../aggregate-reports"/>
+		<property name="aggregate.junit.xml" value="${aggregate.dir}/junit-xml"/>
+		<property name="aggregate.junit.html" value="${aggregate.dir}/junit-html"/>
+		<property name="aggregate.jacoco.exec" value="${aggregate.dir}/jacoco-exec"/>
+		<property name="aggregate.jacoco.html" value="${aggregate.dir}/jacoco-html"/>
+
+		<!-- JaCoCo libraries -->
+		<path id="jacoco.classpath">
+			<fileset dir="${server}/lib/ant">
+				<include name="org.jacoco.ant-0.8.15.jar"/>
+				<include name="org.jacoco.core-0.8.15.jar"/>
+				<include name="org.jacoco.report-0.8.15.jar"/>
+				<include name="org.jacoco.agent-0.8.15.jar"/>
+				<include name="asm-9.10.1.jar"/>
+				<include name="asm-tree-9.10.1.jar"/>
+				<include name="asm-commons-9.10.1.jar"/>
+			</fileset>
+		</path>
+
+		<taskdef uri="antlib:org.jacoco.ant"
+				 resource="org/jacoco/ant/antlib.xml"
+				 classpathref="jacoco.classpath"/>
+	</target>
+
+	<target name="aggregate-junit-reports" depends="aggregate-init" description="Aggregate JUnit test reports from all modules">
+		<echo message=""/>
+		<echo message="========================================"/>
+		<echo message="Aggregating JUnit Test Reports"/>
+		<echo message="========================================"/>
+
+		<!-- Create directories -->
+		<mkdir dir="${aggregate.junit.xml}"/>
+		<mkdir dir="${aggregate.junit.html}"/>
+
+		<!-- Copy all JUnit XML reports from Donkey module -->
+		<echo message="Collecting Donkey test reports..."/>
+		<copy todir="${aggregate.junit.xml}" failonerror="false">
+			<fileset dir="${donkey}/junit-reports" erroronmissingdir="false">
+				<include name="TEST-*.xml"/>
+			</fileset>
+		</copy>
+
+		<!-- Copy all JUnit XML reports from Donkey multi-database tests -->
+		<copy todir="${aggregate.junit.xml}" failonerror="false">
+			<fileset dir="${donkey}/junit-reports-derby" erroronmissingdir="false">
+				<include name="TEST-*.xml"/>
+			</fileset>
+		</copy>
+		<copy todir="${aggregate.junit.xml}" failonerror="false">
+			<fileset dir="${donkey}/junit-reports-postgres" erroronmissingdir="false">
+				<include name="TEST-*.xml"/>
+			</fileset>
+		</copy>
+		<copy todir="${aggregate.junit.xml}" failonerror="false">
+			<fileset dir="${donkey}/junit-reports-mysql" erroronmissingdir="false">
+				<include name="TEST-*.xml"/>
+			</fileset>
+		</copy>
+		<copy todir="${aggregate.junit.xml}" failonerror="false">
+			<fileset dir="${donkey}/junit-reports-sqlserver" erroronmissingdir="false">
+				<include name="TEST-*.xml"/>
+			</fileset>
+		</copy>
+		<copy todir="${aggregate.junit.xml}" failonerror="false">
+			<fileset dir="${donkey}/junit-reports-oracle" erroronmissingdir="false">
+				<include name="TEST-*.xml"/>
+			</fileset>
+		</copy>
+
+		<!-- Copy all JUnit XML reports from Server module -->
+		<echo message="Collecting Server test reports..."/>
+		<copy todir="${aggregate.junit.xml}" failonerror="false">
+			<fileset dir="${server}/junit-reports" erroronmissingdir="false">
+				<include name="TEST-*.xml"/>
+			</fileset>
+		</copy>
+
+		<!-- Copy all JUnit XML reports from Client module -->
+		<echo message="Collecting Client test reports..."/>
+		<copy todir="${aggregate.junit.xml}" failonerror="false">
+			<fileset dir="${client}/junit-reports" erroronmissingdir="false">
+				<include name="TEST-*.xml"/>
+			</fileset>
+		</copy>
+
+		<!-- Copy all JUnit XML reports from CLI (command) module -->
+		<echo message="Collecting CLI test reports..."/>
+		<copy todir="${aggregate.junit.xml}" failonerror="false">
+			<fileset dir="${cli}/junit-reports" erroronmissingdir="false">
+				<include name="TEST-*.xml"/>
+			</fileset>
+		</copy>
+
+		<!-- Copy all JUnit XML reports from custom extensions (IRT-1056) -->
+		<echo message="Collecting Dynamic Lookup Gateway test reports..."/>
+		<copy todir="${aggregate.junit.xml}" failonerror="false">
+			<fileset dir="${custom-extensions}/dynamic-lookup-gateway/junit-reports" erroronmissingdir="false">
+				<include name="TEST-*.xml"/>
+			</fileset>
+		</copy>
+		<echo message="Collecting Message Trends test reports..."/>
+		<copy todir="${aggregate.junit.xml}" failonerror="false">
+			<fileset dir="${custom-extensions}/message-trends/junit-reports" erroronmissingdir="false">
+				<include name="TEST-*.xml"/>
+			</fileset>
+		</copy>
+
+		<!-- Generate aggregated HTML report -->
+		<echo message="Generating aggregated HTML report..."/>
+		<junitreport todir="${aggregate.junit.xml}">
+			<fileset dir="${aggregate.junit.xml}">
+				<include name="TEST-*.xml"/>
+			</fileset>
+			<report format="frames" todir="${aggregate.junit.html}">
+				<param name="TITLE" expression="BridgeLink - All Modules Test Report"/>
+			</report>
+		</junitreport>
+
+		<echo message=""/>
+		<echo message="========================================"/>
+		<echo message="JUnit Aggregation Complete!"/>
+		<echo message="========================================"/>
+		<echo message="Report location: ${aggregate.junit.html}/index.html"/>
+		<echo message=""/>
+	</target>
+
+	<target name="aggregate-jacoco-reports" depends="aggregate-init" description="Aggregate JaCoCo coverage reports from all modules">
+		<echo message=""/>
+		<echo message="========================================"/>
+		<echo message="Aggregating JaCoCo Coverage Reports"/>
+		<echo message="========================================"/>
+
+		<!-- Create directories -->
+		<mkdir dir="${aggregate.jacoco.exec}"/>
+		<mkdir dir="${aggregate.jacoco.html}"/>
+
+		<!-- Merge all JaCoCo execution data files -->
+		<echo message="Merging coverage data..."/>
+		<jacoco:merge destfile="${aggregate.jacoco.exec}/merged.exec" xmlns:jacoco="antlib:org.jacoco.ant">
+			<!-- Donkey coverage data -->
+			<fileset dir="${donkey}" includes="code-coverage-reports/jacoco.exec" erroronmissingdir="false"/>
+			<fileset dir="${donkey}" includes="code-coverage-reports-derby/jacoco.exec" erroronmissingdir="false"/>
+			<fileset dir="${donkey}" includes="code-coverage-reports-postgres/jacoco.exec" erroronmissingdir="false"/>
+			<fileset dir="${donkey}" includes="code-coverage-reports-mysql/jacoco.exec" erroronmissingdir="false"/>
+			<fileset dir="${donkey}" includes="code-coverage-reports-sqlserver/jacoco.exec" erroronmissingdir="false"/>
+			<fileset dir="${donkey}" includes="code-coverage-reports-oracle/jacoco.exec" erroronmissingdir="false"/>
+
+			<!-- Server coverage data -->
+			<fileset dir="${server}" includes="code-coverage-reports/jacoco.exec" erroronmissingdir="false"/>
+
+			<!-- Client coverage data -->
+			<fileset dir="${client}" includes="code-coverage-reports/jacoco.exec" erroronmissingdir="false"/>
+
+			<!-- CLI (command) coverage data -->
+			<fileset dir="${cli}" includes="code-coverage-reports/jacoco.exec" erroronmissingdir="false"/>
+
+			<!-- Custom extension coverage data (IRT-1056) -->
+			<fileset dir="${custom-extensions}/dynamic-lookup-gateway" includes="code-coverage-reports/jacoco.exec" erroronmissingdir="false"/>
+			<fileset dir="${custom-extensions}/message-trends" includes="code-coverage-reports/jacoco.exec" erroronmissingdir="false"/>
+		</jacoco:merge>
+
+		<!-- Generate aggregated coverage report -->
+		<echo message="Generating aggregated coverage report..."/>
+		<jacoco:report xmlns:jacoco="antlib:org.jacoco.ant">
+			<executiondata>
+				<file file="${aggregate.jacoco.exec}/merged.exec"/>
+			</executiondata>
+
+			<structure name="BridgeLink - All Modules">
+				<!-- Donkey classes and sources -->
+				<group name="Donkey Module">
+					<classfiles>
+						<fileset dir="${donkey}/classes" erroronmissingdir="false">
+							<include name="**/*.class"/>
+						</fileset>
+					</classfiles>
+					<sourcefiles encoding="UTF-8">
+						<fileset dir="${donkey}/src/main/java" erroronmissingdir="false"/>
+					</sourcefiles>
+				</group>
+
+				<!-- Server classes and sources -->
+				<group name="Server Module">
+					<classfiles>
+						<fileset dir="${server}/classes" erroronmissingdir="false">
+							<include name="**/*.class"/>
+						</fileset>
+					</classfiles>
+					<sourcefiles encoding="UTF-8">
+						<fileset dir="${server}/src" erroronmissingdir="false">
+							<include name="**/*.java"/>
+						</fileset>
+					</sourcefiles>
+				</group>
+
+				<!-- Client classes and sources -->
+				<group name="Client Module">
+					<classfiles>
+						<fileset dir="${client}/classes" erroronmissingdir="false">
+							<include name="**/*.class"/>
+						</fileset>
+					</classfiles>
+					<sourcefiles encoding="UTF-8">
+						<fileset dir="${client}/src" erroronmissingdir="false">
+							<include name="**/*.java"/>
+						</fileset>
+					</sourcefiles>
+				</group>
+
+				<!-- CLI (command) classes and sources -->
+				<group name="CLI Module">
+					<classfiles>
+						<fileset dir="${cli}/classes" erroronmissingdir="false">
+							<include name="**/*.class"/>
+						</fileset>
+					</classfiles>
+					<sourcefiles encoding="UTF-8">
+						<fileset dir="${cli}/src" erroronmissingdir="false">
+							<include name="**/*.java"/>
+						</fileset>
+					</sourcefiles>
+				</group>
+
+				<!-- Dynamic Lookup Gateway extension -->
+				<group name="Dynamic Lookup Gateway">
+					<classfiles>
+						<fileset dir="${custom-extensions}/dynamic-lookup-gateway/build/classes/server" erroronmissingdir="false">
+							<include name="**/*.class"/>
+						</fileset>
+						<fileset dir="${custom-extensions}/dynamic-lookup-gateway/build/classes/shared" erroronmissingdir="false">
+							<include name="**/*.class"/>
+						</fileset>
+					</classfiles>
+					<sourcefiles encoding="UTF-8">
+						<fileset dir="${custom-extensions}/dynamic-lookup-gateway/server/src/main/java" erroronmissingdir="false">
+							<include name="**/*.java"/>
+						</fileset>
+						<fileset dir="${custom-extensions}/dynamic-lookup-gateway/shared/src/main/java" erroronmissingdir="false">
+							<include name="**/*.java"/>
+						</fileset>
+					</sourcefiles>
+				</group>
+
+				<!-- Message Trends extension -->
+				<group name="Message Trends">
+					<classfiles>
+						<fileset dir="${custom-extensions}/message-trends/build/classes/server" erroronmissingdir="false">
+							<include name="**/*.class"/>
+						</fileset>
+						<fileset dir="${custom-extensions}/message-trends/build/classes/shared" erroronmissingdir="false">
+							<include name="**/*.class"/>
+						</fileset>
+					</classfiles>
+					<sourcefiles encoding="UTF-8">
+						<fileset dir="${custom-extensions}/message-trends/server/src/main/java" erroronmissingdir="false">
+							<include name="**/*.java"/>
+						</fileset>
+						<fileset dir="${custom-extensions}/message-trends/shared/src/main/java" erroronmissingdir="false">
+							<include name="**/*.java"/>
+						</fileset>
+					</sourcefiles>
+				</group>
+			</structure>
+
+			<html destdir="${aggregate.jacoco.html}"/>
+			<xml destfile="${aggregate.jacoco.exec}/jacoco-report.xml"/>
+			<csv destfile="${aggregate.jacoco.exec}/jacoco-report.csv"/>
+		</jacoco:report>
+
+		<echo message=""/>
+		<echo message="========================================"/>
+		<echo message="JaCoCo Aggregation Complete!"/>
+		<echo message="========================================"/>
+		<echo message="Report location: ${aggregate.jacoco.html}/index.html"/>
+		<echo message=""/>
+	</target>
+
+	<target name="aggregate-test-reports" depends="aggregate-junit-reports, aggregate-jacoco-reports" description="Aggregate both JUnit and JaCoCo reports from all modules">
+		<echo message=""/>
+		<echo message="=========================================="/>
+		<echo message="All Reports Aggregated Successfully!"/>
+		<echo message="=========================================="/>
+		<echo message=""/>
+		<echo message="JUnit Test Report:"/>
+		<echo message="  ${aggregate.junit.html}/index.html"/>
+		<echo message=""/>
+		<echo message="JaCoCo Coverage Report:"/>
+		<echo message="  ${aggregate.jacoco.html}/index.html"/>
+		<echo message=""/>
+		<echo message="=========================================="/>
+	</target>
+
+	<!-- ========================================================================= -->
+	<!-- End Aggregated Test Reporting                                             -->
+	<!-- ========================================================================= -->
 
 	<target name="remove-classes" depends="init">
 		<ant antfile="${donkey}/build.xml" dir="${donkey}" target="remove-classes"/>

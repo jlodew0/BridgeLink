@@ -11,6 +11,7 @@ package com.mirth.connect.client.core;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 import java.io.ByteArrayInputStream;
@@ -135,6 +136,50 @@ public class PropertiesConfigurationUtilTest {
         file.delete();
     }
     
+    /**
+     * CVE-2024-29131 regression guard: a self-referencing property must not cause an infinite loop.
+     * The {@code @Test(timeout = 5000)} annotation is the primary guard — if commons-configuration2
+     * ever regresses to the old infinite-interpolation behavior, this test will fail within 5 seconds
+     * rather than hanging forever. Any exception thrown by the interpolation engine is acceptable;
+     * the critical assertion is that the test completes within the timeout.
+     */
+    @Test(timeout = 5000)
+    public void testRecursivePropertyResolution() throws Exception {
+        PropertiesConfiguration config = PropertiesConfigurationUtil.create();
+        config.setProperty("key", "${key}");
+        // CVE-2024-29131: before fix, this hung infinitely; after 2.12.0 fix, throws or returns safely
+        try {
+            String value = config.getString("key");
+            // If it returns without throwing, the value must be finite (not an infinite expansion)
+            assertNotNull(value);
+        } catch (Exception e) {
+            // Any exception (IllegalStateException, ConfigurationRuntimeException, etc.) is acceptable
+            // The critical guarantee is that the test completes within 5 seconds (timeout above)
+            assertNotNull(e.getMessage());
+        }
+    }
+
+    /**
+     * Prefixed variables such as {@code ${sys:...}} and {@code ${env:...}} resolve through
+     * commons-text lookups. Since commons-configuration2 2.14.0 that path calls
+     * {@code StringLookup.apply(String)}, which commons-text added in 1.14.0, so a newer
+     * commons-configuration2 paired with an older commons-text throws NoSuchMethodError here.
+     */
+    @Test
+    public void testPrefixedLookupResolves() throws Exception {
+        String key = "bridgelink.test." + UUID.randomUUID();
+        System.setProperty(key, "fromSystem");
+        File file = new File(UUID.randomUUID().toString());
+        try {
+            FileUtils.writeStringToFile(file, "sys.value = ${sys:" + key + "}\n", "UTF-8");
+            PropertiesConfiguration config = PropertiesConfigurationUtil.create(file);
+            assertEquals("fromSystem", config.getString("sys.value"));
+        } finally {
+            System.clearProperty(key);
+            file.delete();
+        }
+    }
+
     @Test
     public void testCreateReloadingBuilderCommaDelimited() throws Exception {
         File file = new File(UUID.randomUUID().toString());

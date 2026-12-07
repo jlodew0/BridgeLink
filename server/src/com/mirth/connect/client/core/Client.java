@@ -68,6 +68,7 @@ import com.mirth.commons.encryption.KeyEncryptor;
 import com.mirth.connect.client.core.Operation.ExecuteType;
 import com.mirth.connect.client.core.api.BaseServletInterface;
 import com.mirth.connect.client.core.api.InvocationHandlerRecorder;
+import com.mirth.connect.client.core.api.RawContent;
 import com.mirth.connect.client.core.api.providers.MetaDataSearchParamConverterProvider.MetaDataSearch;
 import com.mirth.connect.client.core.api.servlets.AlertServletInterface;
 import com.mirth.connect.client.core.api.servlets.ChannelGroupServletInterface;
@@ -135,6 +136,7 @@ import com.mirth.connect.model.filters.MessageFilter;
 import com.mirth.connect.server.util.DebuggerUtil;
 import com.mirth.connect.util.ConfigurationProperty;
 import com.mirth.connect.util.ConnectionTestResponse;
+import com.mirth.connect.util.KeystoreRegenerationResponse;
 import com.mirth.connect.util.MirthSSLUtil;
 import com.mirth.connect.util.messagewriter.EncryptionType;
 import com.mirth.connect.util.messagewriter.MessageWriterOptions;
@@ -734,8 +736,18 @@ public class Client implements UserServletInterface, ConfigurationServletInterfa
     }
 
     /**
+     * Regenerates the keystore with new passwords.
+     *
+     * @see ConfigurationServletInterface#regenerateKeystore
+     */
+    @Override
+    public KeystoreRegenerationResponse regenerateKeystore() throws ClientException {
+        return getServlet(ConfigurationServletInterface.class).regenerateKeystore();
+    }
+
+    /**
      * Returns an UpdateSettings object with all update settings.
-     * 
+     *
      * @see ConfigurationServletInterface#getUpdateSettings
      */
     @Override
@@ -951,6 +963,66 @@ public class Client implements UserServletInterface, ConfigurationServletInterfa
     @Override
     public int getRhinoLanguageVersion() throws ClientException {
         return getServlet(ConfigurationServletInterface.class).getRhinoLanguageVersion();
+    }
+
+    /**
+     * Returns the catalog of script reference/autocomplete entries.
+     *
+     * @see ConfigurationServletInterface#getScriptReferences
+     */
+    @Override
+    public RawContent getScriptReferences() throws ClientException {
+        return getServlet(ConfigurationServletInterface.class).getScriptReferences();
+    }
+
+    /**
+     * Validates a JavaScript script using the server's Rhino engine.
+     *
+     * @see ConfigurationServletInterface#validateScript
+     */
+    @Override
+    public RawContent validateScript(String script) throws ClientException {
+        return getServlet(ConfigurationServletInterface.class).validateScript(script);
+    }
+
+    /**
+     * Validates multiple JavaScript scripts in one request using the server's Rhino engine.
+     *
+     * @see ConfigurationServletInterface#validateScripts
+     */
+    @Override
+    public RawContent validateScripts(String request) throws ClientException {
+        return getServlet(ConfigurationServletInterface.class).validateScripts(request);
+    }
+
+    /**
+     * Validates a Quartz cron expression using the server's real Quartz CronExpression parser.
+     *
+     * @see ConfigurationServletInterface#validateCron
+     */
+    @Override
+    public RawContent validateCron(String expression) throws ClientException {
+        return getServlet(ConfigurationServletInterface.class).validateCron(expression);
+    }
+
+    /**
+     * Resolves ${...} template values using the server's real template engine.
+     *
+     * @see ConfigurationServletInterface#replaceTemplate
+     */
+    @Override
+    public RawContent replaceTemplate(String channelId, String template) throws ClientException {
+        return getServlet(ConfigurationServletInterface.class).replaceTemplate(channelId, template);
+    }
+
+    /**
+     * Pretty-prints a JavaScript/E4X script using the server's js-beautify formatter.
+     *
+     * @see ConfigurationServletInterface#prettyPrintScript
+     */
+    @Override
+    public javax.ws.rs.core.Response prettyPrintScript(String script) throws ClientException {
+        return getServlet(ConfigurationServletInterface.class).prettyPrintScript(script);
     }
 
     /*******************
@@ -1385,6 +1457,16 @@ public class Client implements UserServletInterface, ConfigurationServletInterfa
     }
 
     /**
+     * Returns the live threads belonging to a deployed channel, as plain JSON (IRT-2107).
+     *
+     * @see ChannelStatusServletInterface#getChannelThreads
+     */
+    @Override
+    public javax.ws.rs.core.Response getChannelThreads(String channelId, Integer maxFrames) throws ClientException {
+        return getServlet(ChannelStatusServletInterface.class).getChannelThreads(channelId, maxFrames);
+    }
+
+    /**
      * Halts the channels with the specified IDs.
      * 
      * @see ChannelStatusServletInterface#haltChannels
@@ -1566,42 +1648,42 @@ public class Client implements UserServletInterface, ConfigurationServletInterfa
      */
 
     public List<ChannelStatistics> getStatistics() throws ClientException {
-        return getServlet(ChannelStatisticsServletInterface.class).getStatistics(null, false, null, null, false);
+        return getServlet(ChannelStatisticsServletInterface.class).getStatistics(null, false, null, null, false, false);
     }
 
     /**
      * Returns the individual statistics for channels. Has option to include undeployed channels.
-     * 
+     *
      * @see ChannelStatisticsServletInterface#getStatistics
      */
 
     public List<ChannelStatistics> getStatistics(boolean includeUndeployed) throws ClientException {
-        return getServlet(ChannelStatisticsServletInterface.class).getStatistics(null, includeUndeployed, null, null, false);
+        return getServlet(ChannelStatisticsServletInterface.class).getStatistics(null, includeUndeployed, null, null, false, false);
     }
 
     /**
      * Returns the individual statistics for channels. Has option to include undeployed channels and
      * to aggregate stats.
-     * 
+     *
      * @see ChannelStatisticsServletInterface#getStatistics
      */
 
     public List<ChannelStatistics> getStatistics(boolean includeUndeployed, boolean aggregateStats) throws ClientException {
-        return getServlet(ChannelStatisticsServletInterface.class).getStatistics(null, includeUndeployed, null, null, aggregateStats);
+        return getServlet(ChannelStatisticsServletInterface.class).getStatistics(null, includeUndeployed, null, null, aggregateStats, false);
     }
 
     /**
      * Returns the individual statistics for channels supplied. Has option to include undeployed
      * channels, aggregate stats, and also include OR exclude connectors.
-     * 
+     *
      * @see ChannelStatisticsServletInterface#getStatistics
      */
     @Override
-    public List<ChannelStatistics> getStatistics(Set<String> channelIds, boolean includeUndeployed, Set<Integer> includeMetadataIds, Set<Integer> excludeMetadataIds, boolean aggregateStats) throws ClientException {
+    public List<ChannelStatistics> getStatistics(Set<String> channelIds, boolean includeUndeployed, Set<Integer> includeMetadataIds, Set<Integer> excludeMetadataIds, boolean aggregateStats, boolean useStorageStats) throws ClientException {
         if (CollectionUtils.size(channelIds) > MAX_QUERY_PARAM_COLLECTION_SIZE) {
-            return getStatisticsPost(channelIds, includeUndeployed, includeMetadataIds, excludeMetadataIds, aggregateStats);
+            return getStatisticsPost(channelIds, includeUndeployed, includeMetadataIds, excludeMetadataIds, aggregateStats, useStorageStats);
         }
-        return getServlet(ChannelStatisticsServletInterface.class).getStatistics(channelIds, includeUndeployed, includeMetadataIds, excludeMetadataIds, aggregateStats);
+        return getServlet(ChannelStatisticsServletInterface.class).getStatistics(channelIds, includeUndeployed, includeMetadataIds, excludeMetadataIds, aggregateStats, useStorageStats);
     }
 
     /**
@@ -1609,12 +1691,12 @@ public class Client implements UserServletInterface, ConfigurationServletInterfa
      * channels, aggregate stats, and also include OR exclude connectors. This is a POST request
      * alternative to GET /statistics that may be used when there are too many channel IDs to
      * include in the query parameters.
-     * 
+     *
      * @see ChannelStatisticsServletInterface#getStatistics
      */
     @Override
-    public List<ChannelStatistics> getStatisticsPost(Set<String> channelIds, boolean includeUndeployed, Set<Integer> includeMetadataIds, Set<Integer> excludeMetadataIds, boolean aggregateStats) throws ClientException {
-        return getServlet(ChannelStatisticsServletInterface.class).getStatisticsPost(channelIds, includeUndeployed, includeMetadataIds, excludeMetadataIds, aggregateStats);
+    public List<ChannelStatistics> getStatisticsPost(Set<String> channelIds, boolean includeUndeployed, Set<Integer> includeMetadataIds, Set<Integer> excludeMetadataIds, boolean aggregateStats, boolean useStorageStats) throws ClientException {
+        return getServlet(ChannelStatisticsServletInterface.class).getStatisticsPost(channelIds, includeUndeployed, includeMetadataIds, excludeMetadataIds, aggregateStats, useStorageStats);
     }
 
     /**
@@ -2487,6 +2569,16 @@ public class Client implements UserServletInterface, ConfigurationServletInterfa
         return getServlet(CodeTemplateServletInterface.class).updateLibrariesAndTemplates(libraries, removedLibraryIds, updatedCodeTemplates, removedCodeTemplateIds, override);
     }
 
+    /**
+     * Regenerates the JSDoc comment block for a code template's JavaScript.
+     *
+     * @see CodeTemplateServletInterface#generateDoc
+     */
+    @Override
+    public javax.ws.rs.core.Response generateDoc(String code) throws ClientException {
+        return getServlet(CodeTemplateServletInterface.class).generateDoc(code);
+    }
+
     /*************************
      * Database Task Servlet *
      *************************/
@@ -2617,8 +2709,41 @@ public class Client implements UserServletInterface, ConfigurationServletInterfa
     }
 
     /**
+     * Returns webadmin UI manifest entries for all installed and enabled extensions that carry a
+     * webadmin/webadmin.json. The response is plain JSON.
+     *
+     * @see ExtensionServletInterface#getWebAdminManifests
+     */
+    @Override
+    public RawContent getWebAdminManifests() throws ClientException {
+        return getServlet(ExtensionServletInterface.class).getWebAdminManifests();
+    }
+
+    /**
+     * Returns the default connector properties XML for a transport declared by the named
+     * extension. The response is raw XML.
+     *
+     * @see ExtensionServletInterface#getWebAdminConnectorDefaults
+     */
+    @Override
+    public javax.ws.rs.core.Response getWebAdminConnectorDefaults(String extensionName, String transportName) throws ClientException {
+        return getServlet(ExtensionServletInterface.class).getWebAdminConnectorDefaults(extensionName, transportName);
+    }
+
+    /**
+     * Returns the default data type properties XML for a data type declared by the named
+     * extension. The response is raw XML.
+     *
+     * @see ExtensionServletInterface#getWebAdminDataTypeDefaults
+     */
+    @Override
+    public javax.ws.rs.core.Response getWebAdminDataTypeDefaults(String extensionName, String dataTypeName) throws ClientException {
+        return getServlet(ExtensionServletInterface.class).getWebAdminDataTypeDefaults(extensionName, dataTypeName);
+    }
+
+    /**
      * Returns the enabled status of an extension.
-     * 
+     *
      * @see ExtensionServletInterface#isExtensionEnabled
      */
     @Override

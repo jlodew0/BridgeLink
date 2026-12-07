@@ -4,6 +4,12 @@
 	<property name="keystore_property_file" value="keystore.properties" />
 	<property name="manifest_thread_count" value="4" />
 	<property name="signjar_thread_count" value="4" />
+	<property name="junit_thread_count" value="2" />
+	<!-- Comma-separated ant patterns selecting which test classes test-run executes.
+	     The defaults run everything; mirth-build.xml's shard targets override them so
+	     CI can split the suite across parallel jobs (IRT-1932). -->
+	<property name="server.test.includes" value="**/*Test.class" />
+	<property name="server.test.excludes" value="" />
 	<property name="jdk_src_path" value="" />
 
 	<target name="help">
@@ -79,7 +85,7 @@
 		<!-- compile the source -->
 		<mkdir dir="${classes}" />
 
-		<javac srcdir="${src}" destdir="${classes}" debug="on" includeAntRuntime="false">
+		<javac srcdir="${src}" destdir="${classes}" debug="on" includeAntRuntime="false" release="17">
 			<classpath refid="classpath" />
 			<!-- Uncomment the following and add additional dashes in front of the arguments to allow Java 9+
 				<compilerarg value="-add-modules" />
@@ -1010,7 +1016,6 @@
 			<include name="com/mirth/connect/plugins/*.class" />
 			<include name="com/mirth/connect/connectors/*.class" />
 			<include name="org/**" />
-			<include name="net/sourceforge/jtds/ssl/**" />
 
 			<include name="mirth-client.jnlp" />
 
@@ -1028,7 +1033,7 @@
 
 			<manifest>
 				<attribute name="Main-Class" value="com.mirth.connect.server.launcher.MirthLauncher" />
-				<attribute name="Class-Path" value="server-lib/commons/commons-io-2.13.0.jar server-lib/commons/commons-configuration2-2.8.0.jar server-lib/commons/commons-lang3-3.13.0.jar server-lib/commons/commons-logging-1.2.jar server-lib/commons/commons-beanutils-1.9.4.jar server-lib/commons/commons-text-1.10.0.jar server-lib/commons/commons-collections-3.2.2.jar conf/" />
+				<attribute name="Class-Path" value="server-lib/commons/commons-io-2.22.0.jar server-lib/commons/commons-configuration2-2.15.1.jar server-lib/commons/commons-lang3-3.18.0.jar server-lib/commons/commons-logging-1.3.3.jar server-lib/commons/commons-beanutils-1.11.0.jar server-lib/commons/commons-text-1.15.0.jar server-lib/commons/commons-collections-3.2.2.jar server-lib/log4j/log4j-api-2.25.5.jar server-lib/log4j/log4j-core-2.25.5.jar server-lib/log4j/log4j-1.2-api-2.25.5.jar conf/" />
 			</manifest>
 		</jar>
 
@@ -1046,25 +1051,30 @@
 
 		<taskdef resource="net/sf/antcontrib/antlib.xml" classpathref="classpath" />
 
-		<!-- modify jar manifests -->
-		<!-- don't modify bcprov, since it already has the manifest changes and is signed by BC -->
-		<echo message="[Thread Count: ${manifest_thread_count}] Modifying jar manifests to add Permissions: all-permissions; Codebase: *; Application-Name: Mirth Connect" />
-		<for param="jarFile" parallel="true" threadCount="${manifest_thread_count}">
-			<fileset dir="${setup.client.lib}" includes="**/*.jar" excludes="bcp*.jar,bcutil*.jar"/>
-			<fileset dir="${setup.extensions}" includes="**/*.jar" />
-			<sequential>
-				<apply executable="jar">
-					<arg value="umf" />
-					<arg line="custom_manifest.mf" />
-					<srcfile />
-					<fileset file="@{jarFile}"/>
-				</apply>
-			</sequential>
-		</for>
-		<!-- sign jars for webstart -->
-		<echo message="[Thread Count: ${signjar_thread_count}] Signing jars for Java Web Start" />
-		<property file="${keystore_property_file}" />
+		<!-- modify jar manifests and sign jars for webstart -->
+		<!-- Skip both steps when -Dskip.signing=true (official release: Windows EC2 signs instead) -->
+		<if>
+			<not><isset property="skip.signing"/></not>
+			<then>
+				<!-- modify jar manifests -->
+				<!-- don't modify bcprov, since it already has the manifest changes and is signed by BC -->
+				<echo message="[Thread Count: ${manifest_thread_count}] Modifying jar manifests to add Permissions: all-permissions; Codebase: *; Application-Name: Mirth Connect" />
+				<for param="jarFile" parallel="true" threadCount="${manifest_thread_count}">
+					<fileset dir="${setup.client.lib}" includes="**/*.jar" excludes="bcp*.jar,bcutil*.jar"/>
+					<fileset dir="${setup.extensions}" includes="**/*.jar" />
+					<sequential>
+						<apply executable="jar">
+							<arg value="umf" />
+							<arg line="custom_manifest.mf" />
+							<srcfile />
+							<fileset file="@{jarFile}"/>
+						</apply>
+					</sequential>
+				</for>
 
+				<!-- sign jars for webstart -->
+				<echo message="[Thread Count: ${signjar_thread_count}] Signing jars for Java Web Start" />
+				<property file="${keystore_property_file}" />
 				<for param="jarFile" parallel="true" threadCount="${signjar_thread_count}">
 					<fileset dir="${setup.client.lib}" includes="**/*.jar" />
 					<fileset dir="${setup.extensions}" includes="**/*.jar" />
@@ -1078,6 +1088,11 @@
 						</retry>
 					</sequential>
 				</for>
+			</then>
+			<else>
+				<echo message="[skip.signing=true] Skipping JAR signing — Windows EC2 will sign with DigiCert Keylocker" />
+			</else>
+		</if>
 	</target>
 
 	<target name="create-extension-zips" depends="create-setup">
@@ -1129,7 +1144,9 @@
 		<mkdir dir="${dist}" />
 	</target>
 
-	<target name="create-javadocs" depends="init">
+	<!-- skip.javadocs skips userutil javadoc generation; CI test builds set it since
+	     nothing in the test run consumes the docs. Release builds must not set it. -->
+	<target name="create-javadocs" depends="init" unless="skip.javadocs">
 		<mkdir dir="${docs.javadocs}" />
 
 		<javadoc sourcepath="${src}:${jdk_src_path}" destdir="${docs.javadocs.userapi}" packagenames="com.mirth.connect.server.userutil,com.mirth.connect.userutil,com.mirth.connect.plugins.httpauth.userutil" link="https://docs.oracle.com/javase/8/docs/api/">
@@ -1153,11 +1170,12 @@
 				<pathelement location="classes" />
 				<pathelement location="${setup.conf}" />
 				<fileset dir="${lib}">
-					<include name="log4j/log4j-api-2.17.2.jar" />
-					<include name="log4j/log4j-core-2.17.2.jar" />
-					<include name="database/derby-10.10.2.0.jar" />
-					<include name="database/derbytools-10.10.2.0.jar" />
-					<include name="commons/commons-io-2.13.0.jar" />
+					<include name="log4j/log4j-api-2.25.5.jar" />
+					<include name="log4j/log4j-core-2.25.5.jar" />
+					<include name="database/derby-10.17.1.0.jar" />
+					<include name="database/derbytools-10.17.1.0.jar" />
+					<include name="database/derbyshared-10.17.1.0.jar" />
+					<include name="commons/commons-io-2.22.0.jar" />
 				</fileset>
 			</classpath>
 			<arg value="dbconf/derby/derby-database.sql" />
@@ -1200,55 +1218,89 @@
 		<!-- compile the source -->
 		<mkdir dir="${test_classes}" />
 
-		<javac srcdir="${test}" destdir="${test_classes}" debug="on" includeAntRuntime="false">
+		<!-- Unit A (D-01/D-02): release="17" checks the test tree's API surface against ct.sym,
+		     closing the "test code silently uses 21+ APIs" gap ahead of the JDK 17/21/25 CI
+		     matrix (Plan 16-04). NO compilerarg elements are permitted here: javac hard-rejects
+		     the release flag combined with the add-exports/add-opens flags into java.base
+		     (JDK-8308399, empirically verified in 16-RESEARCH.md Pitfall 2).
+		     Any future test that needs a JDK-internal API (sun.*/com.sun.*) at compile time must
+		     be added to Unit A's excludes here AND to quarantine Unit B's explicit include list
+		     below: until then it fails loudly in this unit (D-03 self-policing).
+		     Currently Unit A has NO excludes: the quarantine list is empty. Verified this session
+		     (16-RESEARCH.md Finding 1 / Pitfall 3): zero test files import sun.*/com.sun.* classes;
+		     the internal-package mentions in KeyEncryptorTest/WebStartServletTest/
+		     ObjectXMLSerializerTest are string literals only (XML fixtures, a JNLP template, and
+		     a provider-name argument), none of which require the add-exports flag to compile.
+		     Do NOT pre-populate this list from assumption. -->
+		<javac srcdir="${test}" destdir="${test_classes}" debug="on" includeAntRuntime="false" release="17">
 			<classpath refid="testclasspath" />
-<!--			 Uncomment the following and add additional dashes in front of the arguments to allow Java 9+-->
-							<compilerarg value="--add-modules" />
-							<compilerarg value="java.sql.rowset" />
-							<compilerarg value="--add-exports" />
-							<compilerarg value="java.sql.rowset/com.sun.rowset=ALL-UNNAMED" />
-						<compilerarg value="--add-exports" />
-						<compilerarg value="java.base/com.sun.crypto.provider=ALL-UNNAMED" />
-						<compilerarg value="--add-exports" />
-						<compilerarg value="java.base/sun.security.provider=ALL-UNNAMED" />
-						<compilerarg value="--add-opens" />
-						<compilerarg value="java.base/java.lang=ALL-UNNAMED" />
-						<compilerarg value="--add-opens" />
-						<compilerarg value="java.base/java.lang.reflect=ALL-UNNAMED" />
-						<compilerarg value="--add-opens" />
-						<compilerarg value="java.base/java.math=ALL-UNNAMED" />
-						<compilerarg value="--add-opens" />
-						<compilerarg value="java.base/java.net=ALL-UNNAMED" />
-						<compilerarg value="--add-opens" />
-						<compilerarg value="java.base/java.security=ALL-UNNAMED" />
-						<compilerarg value="--add-opens" />
-						<compilerarg value="java.base/java.security.cert=ALL-UNNAMED" />
-						<compilerarg value="--add-opens" />
-						<compilerarg value="java.base/java.text=ALL-UNNAMED" />
-						<compilerarg value="--add-opens" />
-						<compilerarg value="java.base/java.util=ALL-UNNAMED" />
-						<compilerarg value="--add-opens" />
-						<compilerarg value="java.base/sun.security.pkcs=ALL-UNNAMED" />
-						<compilerarg value="--add-opens" />
-						<compilerarg value="java.base/sun.security.rsa=ALL-UNNAMED" />
-						<compilerarg value="--add-opens" />
-						<compilerarg value="java.base/sun.security.x509=ALL-UNNAMED" />
-						<compilerarg value="--add-opens" />
-						<compilerarg value="java.desktop/java.awt=ALL-UNNAMED" />
-						<compilerarg value="--add-opens" />
-						<compilerarg value="java.desktop/java.awt.color=ALL-UNNAMED" />
-						<compilerarg value="--add-opens" />
-						<compilerarg value="java.desktop/java.awt.font=ALL-UNNAMED" />
-						<compilerarg value="--add-opens" />
-						<compilerarg value="java.xml/com.sun.org.apache.xalan.internal.xsltc.trax=ALL-UNNAMED" />
+		</javac>
 
+		<!-- Unit B (D-01/D-02/D-03): quarantine scaffold for tests that genuinely need
+		     JDK-internal APIs at compile time. Uses source/target (not release) because javac
+		     permits the add-exports/add-opens flags into java.base only under source/target
+		     compilation (see Unit A comment above for the exact rejection). The include list
+		     below is explicit and currently EMPTY: the placeholder include matches no real file,
+		     so this unit compiles 0 source files today (verified: no current test needs it). Ant
+		     semantics trap: a javac with zero nested include elements compiles EVERYTHING, so the
+		     placeholder is required, not optional. When a test is quarantined, exclude it from
+		     Unit A above and replace the placeholder line below with an explicit include element
+		     naming that one file's path (no wildcards). -->
+		<javac srcdir="${test}" destdir="${test_classes}" debug="on" includeAntRuntime="false" source="17" target="17">
+			<classpath refid="testclasspath" />
+			<include name="**/__quarantine_placeholder__/*.java" />
+			<compilerarg value="--add-modules" />
+			<compilerarg value="java.sql.rowset" />
+			<compilerarg value="--add-exports" />
+			<compilerarg value="java.sql.rowset/com.sun.rowset=ALL-UNNAMED" />
+			<compilerarg value="--add-exports" />
+			<compilerarg value="java.base/com.sun.crypto.provider=ALL-UNNAMED" />
+			<compilerarg value="--add-exports" />
+			<compilerarg value="java.base/sun.security.provider=ALL-UNNAMED" />
+			<compilerarg value="--add-opens" />
+			<compilerarg value="java.base/java.lang=ALL-UNNAMED" />
+			<compilerarg value="--add-opens" />
+			<compilerarg value="java.base/java.lang.reflect=ALL-UNNAMED" />
+			<compilerarg value="--add-opens" />
+			<compilerarg value="java.base/java.math=ALL-UNNAMED" />
+			<compilerarg value="--add-opens" />
+			<compilerarg value="java.base/java.net=ALL-UNNAMED" />
+			<compilerarg value="--add-opens" />
+			<compilerarg value="java.base/java.security=ALL-UNNAMED" />
+			<compilerarg value="--add-opens" />
+			<compilerarg value="java.base/java.security.cert=ALL-UNNAMED" />
+			<compilerarg value="--add-opens" />
+			<compilerarg value="java.base/java.text=ALL-UNNAMED" />
+			<compilerarg value="--add-opens" />
+			<compilerarg value="java.base/java.util=ALL-UNNAMED" />
+			<compilerarg value="--add-opens" />
+			<compilerarg value="java.base/sun.security.pkcs=ALL-UNNAMED" />
+			<compilerarg value="--add-opens" />
+			<compilerarg value="java.base/sun.security.rsa=ALL-UNNAMED" />
+			<compilerarg value="--add-opens" />
+			<compilerarg value="java.base/sun.security.x509=ALL-UNNAMED" />
+			<compilerarg value="--add-opens" />
+			<compilerarg value="java.desktop/java.awt=ALL-UNNAMED" />
+			<compilerarg value="--add-opens" />
+			<compilerarg value="java.desktop/java.awt.color=ALL-UNNAMED" />
+			<compilerarg value="--add-opens" />
+			<compilerarg value="java.desktop/java.awt.font=ALL-UNNAMED" />
+			<compilerarg value="--add-opens" />
+			<compilerarg value="java.xml/com.sun.org.apache.xalan.internal.xsltc.trax=ALL-UNNAMED" />
 		</javac>
 
 		<copy todir="${test_classes}">
 			<fileset dir="${test}">
 				<include name="**/*.xml" />
+				<include name="**/*.json" />
 			</fileset>
 		</copy>
+
+		<!-- Copy SqlMapConfig.xml from dbconf to root of test_classes for MyBatis -->
+		<copy file="${dbconf}/SqlMapConfig.xml" todir="${test_classes}" />
+
+		<!-- Copy log4j.properties from test/resources to root of test_classes for logging -->
+		<copy file="${test}/resources/log4j.properties" todir="${test_classes}" failonerror="false" />
 
 		<jar destfile="${test.dist}/${tests.jar}" basedir="${test_classes}">
 			<include name="**/*" />
@@ -1257,13 +1309,13 @@
 
 	<path id="jacoco.classpath">
 		<fileset dir="lib/ant">
-			<include name="org.jacoco.ant-0.8.8.jar"/>
-			<include name="org.jacoco.core-0.8.8.jar"/>
-			<include name="org.jacoco.report-0.8.8.jar"/>
-			<include name="org.jacoco.agent-0.8.8.jar"/>
-			<include name="asm-9.2.jar"/>
-			<include name="asm-tree-9.2.jar"/>
-			<include name="asm-commons-9.2.jar"/>
+			<include name="org.jacoco.ant-0.8.15.jar"/>
+			<include name="org.jacoco.core-0.8.15.jar"/>
+			<include name="org.jacoco.report-0.8.15.jar"/>
+			<include name="org.jacoco.agent-0.8.15.jar"/>
+			<include name="asm-9.10.1.jar"/>
+			<include name="asm-tree-9.10.1.jar"/>
+			<include name="asm-commons-9.10.1.jar"/>
 		</fileset>
 	</path>
 
@@ -1271,7 +1323,7 @@
 			 resource="org/jacoco/ant/antlib.xml"
 			 classpathref="jacoco.classpath"/>
 
-	<target name="test-run" depends="test-compile">
+	<target name="test-run" depends="test-compile" description="Run unit tests and generate code coverage">
 		<property name="junit-reports" value="junit-reports" />
 		<property name="junit-html" value="junit-html" />
 		<property name="code-coverage-reports" value="code-coverage-reports" />
@@ -1284,7 +1336,9 @@
 		<mkdir dir="${junit-html}" />
 
 		<jacoco:coverage destfile="${code-coverage-reports}/jacoco.exec" xmlns:jacoco="antlib:org.jacoco.ant" exclclassloader="sun.reflect.DelegatingClassLoader:javassist.Loader" >
-			<junit haltonfailure="false" fork="true" forkmode="perTest">
+			<!-- threads only applies with forkmode="perTest": each test class already runs in
+			     its own JVM, so running forks concurrently preserves per-JVM isolation. -->
+			<junit haltonfailure="false" failureproperty="test.failed" errorproperty="test.failed" fork="true" forkmode="perTest" threads="${junit_thread_count}" dir="${basedir}">
 				<jvmarg value="-Xms128m" />
 				<jvmarg value="-Xmx2048m" />
 <!--				&lt;!&ndash;Uncomment the following and add additional dashes in front of the arguments to allow Java 9+-->
@@ -1316,8 +1370,8 @@
 				</classpath>
 				<formatter type="xml" />
 				<batchtest todir="${junit-reports}">
-					<fileset dir="${test_classes}">
-						<include name="**/*Test.class" />
+					<fileset dir="${test_classes}" includes="${server.test.includes}" excludes="${server.test.excludes}">
+						<exclude name="**/*$*.class" />
 					</fileset>
 				</batchtest>
 			</junit>
@@ -1330,6 +1384,36 @@
 			</fileset>
 			<report format="frames" todir="${junit-html}" />
 		</junitreport>
+
+		<!-- Automatically generate JaCoCo HTML report after tests -->
+		<antcall target="jacoco-report"/>
+
+		<fail if="test.failed" message="Unit tests failed - see junit-reports/"/>
+	</target>
+
+	<target name="jacoco-report" depends="init">
+		<property name="code-coverage-reports" value="code-coverage-reports" />
+		<property name="jacoco-html" value="jacoco-html" />
+		<delete dir="${jacoco-html}" />
+		<mkdir dir="${jacoco-html}" />
+		<jacoco:report xmlns:jacoco="antlib:org.jacoco.ant">
+			<executiondata>
+				<file file="${code-coverage-reports}/jacoco.exec" />
+			</executiondata>
+			<structure name="BridgeLink Server">
+				<classfiles>
+					<fileset dir="${classes}">
+						<include name="**/*.class" />
+					</fileset>
+				</classfiles>
+				<sourcefiles encoding="UTF-8">
+					<fileset dir="${src}" />
+				</sourcefiles>
+			</structure>
+			<html destdir="${jacoco-html}" />
+			<xml destfile="${code-coverage-reports}/jacoco-report.xml" />
+			<csv destfile="${code-coverage-reports}/jacoco-report.csv" />
+		</jacoco:report>
 	</target>
 
 	<target name="remove-classes" depends="init">

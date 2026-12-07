@@ -24,8 +24,10 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import com.mirth.commons.encryption.Digester;
+import com.mirth.commons.encryption.EncryptionException;
 import com.mirth.connect.client.core.ControllerException;
 import com.mirth.connect.model.Credentials;
+import com.mirth.connect.model.ExtendedLoginStatus;
 import com.mirth.connect.model.LoginStatus;
 import com.mirth.connect.model.LoginStatus.Status;
 import com.mirth.connect.model.LoginStrike;
@@ -43,7 +45,9 @@ import com.mirth.connect.server.util.StatementLock;
 public class DefaultUserController extends UserController {
     public static final String VACUUM_LOCK_PERSON_STATEMENT_ID = "User.vacuumPersonTable";
     public static final String VACUUM_LOCK_PREFERENCES_STATEMENT_ID = "User.vacuumPersonPreferencesTable";
-
+    private static final String INCORRECT_CREDENTIALS_MESSAGE = "Incorrect username or password.";
+    private static final String PASSWORD_NOT_HASHED_MESSAGE = "The new password could not be hashed. The existing password is unchanged.";
+    private static final String PASSWORD_NOT_STORED_MESSAGE = "The new password could not be saved. The existing password is unchanged.";
     private Logger logger = LogManager.getLogger(this.getClass());
     private ExtensionController extensionController = null;
 
@@ -168,28 +172,61 @@ public class DefaultUserController extends UserController {
 
             logger.debug("updating password for user id: " + userId);
 
-            Calendar pruneDate = PasswordRequirementsChecker.getInstance().getLastExpirationDate(passwordRequirements);
-
-            // If a null prune date is returned, do not prune
-            if (pruneDate != null) {
-                Map<String, Object> userDateMap = new HashMap<String, Object>();
-                userDateMap.put("id", userId);
-                userDateMap.put("pruneDate", pruneDate);
-
-                try {
-                    SqlConfig.getInstance().getSqlSessionManager().delete("User.prunePasswords", userDateMap);
-                } catch (Exception e) {
-                    // Don't abort changing the password if pruning fails.
-                    logger.error("There was an error pruning passwords for user id: " + userId, e);
-                }
+            /*
+             * Compute the new hash before anything is written. If hashing fails (for example the
+             * JVM cannot supply a salt generator), nothing has been pruned and the existing
+             * password is still stored. See IRT-2628.
+             */
+            String hashedPassword;
+            try {
+                hashedPassword = digester.digest(plainPassword);
+            } catch (EncryptionException e) {
+                throw new ControllerException(PASSWORD_NOT_HASHED_MESSAGE, e);
             }
+
+            Calendar pruneDate = PasswordRequirementsChecker.getInstance().getLastExpirationDate(passwordRequirements);
 
             Map<String, Object> userPasswordMap = new HashMap<String, Object>();
             userPasswordMap.put("id", userId);
-            userPasswordMap.put("password", digester.digest(plainPassword));
+            userPasswordMap.put("password", hashedPassword);
             userPasswordMap.put("passwordDate", Calendar.getInstance());
-            SqlConfig.getInstance().getSqlSessionManager().insert("User.updateUserPassword", userPasswordMap);
-            SqlConfig.getInstance().getSqlSessionManager().update("User.clearGracePeriod", userId);
+
+            /*
+             * Prune, insert and clear the grace period in one transaction, so that a failure at
+             * any step leaves the existing password stored and usable. The prune runs before the
+             * insert: pruning afterwards could delete the new row on databases whose timestamps
+             * have no fractional seconds. A failed prune fails the change instead of being
+             * ignored. See IRT-2628.
+             */
+            SqlSession session = null;
+            try {
+                session = SqlConfig.getInstance().getSqlSessionManager().openSession(false);
+
+                // If a null prune date is returned, do not prune
+                if (pruneDate != null) {
+                    Map<String, Object> userDateMap = new HashMap<String, Object>();
+                    userDateMap.put("id", userId);
+                    userDateMap.put("pruneDate", pruneDate);
+                    session.delete("User.prunePasswords", userDateMap);
+                }
+
+                session.insert("User.updateUserPassword", userPasswordMap);
+                session.update("User.clearGracePeriod", userId);
+                session.commit();
+            } catch (Exception e) {
+                if (session != null) {
+                    try {
+                        session.rollback(true);
+                    } catch (Exception rollbackException) {
+                        e.addSuppressed(rollbackException);
+                    }
+                }
+                throw new ControllerException(PASSWORD_NOT_STORED_MESSAGE, e);
+            } finally {
+                if (session != null) {
+                    session.close();
+                }
+            }
 
             return null;
         } catch (PersistenceException e) {
@@ -292,6 +329,7 @@ public class DefaultUserController extends UserController {
             boolean authorized = false;
             Credentials credentials = null;
             LoginRequirementsChecker loginRequirementsChecker = null;
+            PasswordRequirements passwordRequirements = ControllerFactory.getFactory().createConfigurationController().getPasswordRequirements();
 
             // Retrieve the matching User
             User validUser = getUser(null, username);
@@ -300,7 +338,11 @@ public class DefaultUserController extends UserController {
                 Digester digester = ControllerFactory.getFactory().createConfigurationController().getDigester();
                 loginRequirementsChecker = new LoginRequirementsChecker(validUser);
                 if (loginRequirementsChecker.isUserLockedOut()) {
-                    return new LoginStatus(LoginStatus.Status.FAIL_LOCKED_OUT, "User account \"" + username + "\" has been locked. You may attempt to login again in " + loginRequirementsChecker.getPrintableStrikeTimeRemaining() + ".");
+                    if (passwordRequirements.getAllowUsernameEnumeration()) {
+                        return new LoginStatus(LoginStatus.Status.FAIL_LOCKED_OUT, "User account \"" + username + "\" has been locked. You may attempt to login again in " + loginRequirementsChecker.getPrintableStrikeTimeRemaining() + ".");
+                    } else {
+                        return new LoginStatus(LoginStatus.Status.FAIL, INCORRECT_CREDENTIALS_MESSAGE);
+                    }
                 }
 
                 loginRequirementsChecker.resetExpiredStrikes();
@@ -311,7 +353,18 @@ public class DefaultUserController extends UserController {
                 if (credentials != null) {
                     if (Pre22PasswordChecker.isPre22Hash(credentials.getPassword())) {
                         if (Pre22PasswordChecker.checkPassword(plainPassword, credentials.getPassword())) {
-                            checkOrUpdateUserPassword(validUser.getId(), plainPassword);
+                            /*
+                             * The pre-2.2 credential has been verified. Re-hashing it is an
+                             * upgrade, not a condition of login, so a failure here must not lock
+                             * the user out: the pre-2.2 credential stays stored and the re-hash is
+                             * retried at the next login. The log line carries the user id only.
+                             * See IRT-2628.
+                             */
+                            try {
+                                checkOrUpdateUserPassword(validUser.getId(), plainPassword);
+                            } catch (ControllerException | RuntimeException e) {
+                                logger.error("Could not re-hash the pre-2.2 password for user id " + validUser.getId() + ". The login proceeds and the re-hash is retried at the next login.", e);
+                            }
                             authorized = true;
                         }
                     } else {
@@ -320,7 +373,6 @@ public class DefaultUserController extends UserController {
                 }
             }
 
-            PasswordRequirements passwordRequirements = ControllerFactory.getFactory().createConfigurationController().getPasswordRequirements();
             LoginStatus loginStatus = null;
 
             if (authorized) {
@@ -374,26 +426,39 @@ public class DefaultUserController extends UserController {
 
                 // If nothing failed (loginStatus != null), set SUCCESS now
                 if (loginStatus == null) {
-                    loginStatus = new LoginStatus(LoginStatus.Status.SUCCESS, "");
+                    /*
+                     * Password requirements are otherwise only applied when a password is set, so a
+                     * password predating a policy change is never re-examined. Login is the one
+                     * point where the server holds the plaintext and can evaluate it. See IRT-1791.
+                     */
+                    List<String> violations = null;
+                    if (passwordRequirements.isEnforceAtLogin()) {
+                        violations = getStoredPasswordViolations(plainPassword, passwordRequirements);
+                    }
 
-                    // Clear the user's grace period if one exists
-                    if (validUser.getGracePeriodStart() != null) {
-                        SqlConfig.getInstance().getSqlSessionManager().update("User.clearGracePeriod", validUser.getId());
+                    if (CollectionUtils.isNotEmpty(violations)) {
+                        loginStatus = new LoginStatus(LoginStatus.Status.SUCCESS_GRACE_PERIOD, buildRequirementsMessage(violations));
+                    } else {
+                        loginStatus = new LoginStatus(LoginStatus.Status.SUCCESS, "");
+
+                        // Clear the user's grace period if one exists
+                        if (validUser.getGracePeriodStart() != null) {
+                            SqlConfig.getInstance().getSqlSessionManager().update("User.clearGracePeriod", validUser.getId());
+                        }
                     }
                 }
             } else {
                 LoginStatus.Status status = LoginStatus.Status.FAIL;
-                String failMessage = "Incorrect username or password.";
+                String failMessage = INCORRECT_CREDENTIALS_MESSAGE;
 
                 if (loginRequirementsChecker != null) {
                     loginRequirementsChecker.incrementStrikes();
 
                     if (loginRequirementsChecker.isLockoutEnabled()) {
-                        if (loginRequirementsChecker.isUserLockedOut()) {
-                            status = LoginStatus.Status.FAIL_LOCKED_OUT;
-                            failMessage += " User account \"" + username + "\" has been locked. You may attempt to login again in " + loginRequirementsChecker.getPrintableStrikeTimeRemaining() + ".";
+                        if (passwordRequirements.getAllowUsernameEnumeration()) {
+                            return new LoginStatus(LoginStatus.Status.FAIL_LOCKED_OUT, "User account \"" + username + "\" has been locked. You may attempt to login again in " + loginRequirementsChecker.getPrintableStrikeTimeRemaining() + ".");
                         } else {
-                            failMessage += " " + loginRequirementsChecker.getAttemptsRemaining() + " login attempt(s) remaining for \"" + username + "\" until the account is locked for " + loginRequirementsChecker.getPrintableLockoutPeriod() + ".";
+                            return new LoginStatus(LoginStatus.Status.FAIL, INCORRECT_CREDENTIALS_MESSAGE);
                         }
                     }
                 }
@@ -407,6 +472,35 @@ public class DefaultUserController extends UserController {
         } finally {
             StatementLock.getInstance(VACUUM_LOCK_PERSON_STATEMENT_ID).readUnlock();
         }
+    }
+
+    /**
+     * Evaluates an already-stored password against the current requirements. Returns the list of
+     * violations, or null if the password still meets them.
+     * <p>
+     * A null user id is passed deliberately. The checker runs its reuse-history checks when given a
+     * real id and either reuse policy is enabled, and at login the user's current password is by
+     * definition in their own credential history — so a real id would report the password as reused
+     * on every login, a violation the user cannot act on. Passing null is the checker's documented
+     * way to skip those checks, and it also keeps this call free of database access, which matters
+     * because authorizeUser runs on every Basic auth REST request.
+     */
+    protected List<String> getStoredPasswordViolations(String plainPassword, PasswordRequirements passwordRequirements) {
+        return PasswordRequirementsChecker.getInstance().doesPasswordMeetRequirements(null, plainPassword, passwordRequirements);
+    }
+
+    /**
+     * Formats requirement violations the way the clients already render them for the set-password
+     * path: a header followed by one bullet per violation.
+     */
+    public static String buildRequirementsMessage(List<String> violations) {
+        StringBuilder builder = new StringBuilder("Your password no longer meets the password requirements. Please change it now:");
+
+        for (String violation : violations) {
+            builder.append("\n - ").append(violation);
+        }
+
+        return builder.toString();
     }
 
     public boolean checkPassword(String plainPassword, String encryptedPassword) {
@@ -622,7 +716,28 @@ public class DefaultUserController extends UserController {
 
     private LoginStatus handleSecondaryAuthentication(String username, LoginStatus loginStatus, LoginRequirementsChecker loginRequirementsChecker, String serverURL) {
         if (loginStatus != null && extensionController.getMultiFactorAuthenticationPlugin() != null && (loginStatus.getStatus() == Status.SUCCESS || loginStatus.getStatus() == Status.SUCCESS_GRACE_PERIOD)) {
+            LoginStatus priorStatus = loginStatus;
             loginStatus = extensionController.getMultiFactorAuthenticationPlugin().authenticate(username, loginStatus, serverURL);
+
+            /*
+             * The plugin returns its own status rather than modifying the one it was given, so a
+             * grace period established above would be dropped for anyone using multi-factor auth.
+             * Restore it only when the plugin has finished and simply passed the login through: an
+             * ExtendedLoginStatus means it is mid-flow and is driving the client itself.
+             */
+            if (priorStatus.getStatus() == Status.SUCCESS_GRACE_PERIOD && loginStatus != null) {
+                if (loginStatus.getStatus() == Status.SUCCESS && !(loginStatus instanceof ExtendedLoginStatus)) {
+                    loginStatus = new LoginStatus(Status.SUCCESS_GRACE_PERIOD, priorStatus.getMessage(), loginStatus.getUpdatedUsername());
+                } else if (loginStatus instanceof ExtendedLoginStatus) {
+                    /*
+                     * Two-leg MFA: this request only reaches the challenge stage, not a completed
+                     * login, and the second leg never sees the plaintext password to re-derive the
+                     * verdict. Carry it forward on the challenge itself so the servlet can stash it
+                     * in the session and restore it once the second leg completes. See IRT-1802.
+                     */
+                    loginStatus = new ExtendedLoginStatus((ExtendedLoginStatus) loginStatus, priorStatus.getMessage());
+                }
+            }
         }
 
         // Only reset strikes if the final status is successful 

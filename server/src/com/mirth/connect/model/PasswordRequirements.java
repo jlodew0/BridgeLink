@@ -29,6 +29,9 @@ public class PasswordRequirements implements Serializable {
     private int gracePeriod;
     private int reusePeriod;
     private int reuseLimit;
+    private boolean allowUsernameEnumeration;
+    private boolean enforceAtLogin;
+    private boolean restrictGraceSessions;
 
     public PasswordRequirements() {
         this.minLength = 0;
@@ -42,9 +45,19 @@ public class PasswordRequirements implements Serializable {
         this.gracePeriod = 0;
         this.reusePeriod = 0;
         this.reuseLimit = 0;
+        this.allowUsernameEnumeration = false;
+        this.enforceAtLogin = true;
+        this.restrictGraceSessions = false;
+    }
+    /**
+     * @deprecated Use {@link #PasswordRequirements(int, int, int, int, int, int, int, int, int, int, int, boolean)} instead.
+     */
+    @Deprecated
+    public PasswordRequirements(int minLength, int minUpper, int minLower, int minNumeric, int minSpecial, int retryLimit, int lockoutPeriod, int expiration, int gracePeriod, int reusePeriod, int reuseLimit) {
+        this(minLength, minUpper, minLower, minNumeric, minSpecial, retryLimit, lockoutPeriod, expiration, gracePeriod, reusePeriod, reuseLimit, false);
     }
 
-    public PasswordRequirements(int minLength, int minUpper, int minLower, int minNumeric, int minSpecial, int retryLimit, int lockoutPeriod, int expiration, int gracePeriod, int reusePeriod, int reuseLimit) {
+    public PasswordRequirements(int minLength, int minUpper, int minLower, int minNumeric, int minSpecial, int retryLimit, int lockoutPeriod, int expiration, int gracePeriod, int reusePeriod, int reuseLimit, boolean allowUsernameEnumeration) {
         this.minLength = minLength;
         this.minUpper = minUpper;
         this.minLower = minLower;
@@ -56,6 +69,9 @@ public class PasswordRequirements implements Serializable {
         this.gracePeriod = gracePeriod;
         this.reusePeriod = reusePeriod;
         this.reuseLimit = reuseLimit;
+        this.allowUsernameEnumeration = allowUsernameEnumeration;
+        this.enforceAtLogin = true;
+        this.restrictGraceSessions = false;
     }
 
     public int getMinLength() {
@@ -144,5 +160,41 @@ public class PasswordRequirements implements Serializable {
 
     public void setReuseLimit(int reuseLimit) {
         this.reuseLimit = reuseLimit;
+    }
+
+
+    public boolean getAllowUsernameEnumeration() {
+        return allowUsernameEnumeration;
+    }
+
+    public void setAllowUsernameEnumeration(boolean allowUsernameEnumeration) {
+        this.allowUsernameEnumeration = allowUsernameEnumeration;
+    }
+
+    /**
+     * Whether an already-stored password is evaluated against these requirements at login. Policy
+     * is otherwise only applied when a password is set, so passwords predating a policy change are
+     * never re-examined.
+     */
+    public boolean isEnforceAtLogin() {
+        return enforceAtLogin;
+    }
+
+    public void setEnforceAtLogin(boolean enforceAtLogin) {
+        this.enforceAtLogin = enforceAtLogin;
+    }
+
+    /**
+     * Whether a grace-period session is restricted to password-change operations. Off by default:
+     * turning it on will reject requests from any automation account whose password does not meet
+     * the current requirements, and there is no way to identify those accounts in advance because
+     * stored passwords are hashed.
+     */
+    public boolean isRestrictGraceSessions() {
+        return restrictGraceSessions;
+    }
+
+    public void setRestrictGraceSessions(boolean restrictGraceSessions) {
+        this.restrictGraceSessions = restrictGraceSessions;
     }
 }

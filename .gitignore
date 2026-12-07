@@ -1,13 +1,43 @@
 
 # /
 
+# Extension testlib/ directories contain binary JARs copied from server/testlib/ — not committed
+custom-extensions/*/testlib/
+
 .idea
 **/*.iml
+.vscode/
+
+# Claude Code: shared config IS committed (skills, agents, hooks, settings.json) so every
+# contributor gets the same setup; everything else under .claude/ is personal or generated.
+# Note the pattern must be `.claude/*`, not `.claude/` — git does not descend into an
+# excluded directory, so a trailing-slash exclusion cannot be negated and the negations
+# below would silently do nothing. Adding a new SHARED dir (commands/, rules/)? Add a
+# negation here, or it never shows up in git status.
+.claude/*
+!.claude/skills/
+!.claude/agents/
+!.claude/settings.json
+
 donkey/donkey-src
 donkey/donkey-test
 .sonar
 **/junit-reports
 **/code-coverage-reports
+**/junit-html
+**/jacoco-html
+
+# Per-database test report output (ant test-run-<db>-db writes <dir>-<dbtype>); gitignore matches
+# whole path components, so the patterns above do not cover these.
+**/junit-reports-*
+**/code-coverage-reports-*
+**/junit-html-*
+**/jacoco-html-*
+
+# Temp files ant's forked <junit> task writes into the module directory; they leak when a forked
+# JVM is killed.
+**/junit[0-9]*.properties
+**/junitvmwatcher*.properties
 .DS_Store
 
 # /client/
@@ -185,6 +215,8 @@ donkey/donkey-test
 /donkey/nbdist
 /donkey/test_classes
 /donkey/junit-reports
+/donkey/derby.log
+/donkey/${dir.base}/
 
 # /donkey/conf/
 
@@ -636,3 +668,43 @@ donkey/donkey-test
 
 # /webadmin/src/com/mirth/connect/webadmin/utils/
 
+# smoke-tests harness run artifacts (mirth.log copies, per-run scratch) — Phase 18
+/smoke-tests/out/
+# smoke-tests driver build output — Phase 18 plan 06 (smoke-tests/build.xml compile/test-run)
+/smoke-tests/build/
+/smoke-tests/junit-reports/
+# regression-scripts/test-irt1541-jsch-sftp-upgrade.sh per-run evidence log — 25.1-03 (SC-3)
+/regression-scripts/irt1541-evidence.log
+# regression-scripts/test-docwriter-upgrade-migration.sh — 22.5-01 (CVE-07/IRT-1491):
+# cached S3 release tarball (~300MB) + per-run evidence dir/log (rtf-diff-surviving.txt in
+# the evidence dir feeds plan 22.5-02's empirical allowlist derivation, so it is NOT
+# wiped between runs by the script itself — but it is build/run output, never committed)
+/regression-scripts/.dist-cache/
+/regression-scripts/docwriter-migration-evidence/
+/regression-scripts/docwriter-migration-evidence.log
+# offline dependency-check-offline target output (Phase 23, D-19) — build output, not evidence
+/dependency-check-out/
+
+
+# CVE scan outputs (regenerated every run by scripts/scan-local.sh and CI)
+/report.html
+/summary.md
+/trivy.json
+/dependency-check-report.*
+
+# Residual docker-test/derby-log ignores from public PR #189 (IRT-1539) not already covered above
+# (/donkey/derby.log and /server/derby.log are pre-existing; these four are the missing subset)
+/donkey/donkeytest
+/donkeytest
+/derby.log
+/server/donkeytest
+
+# Unexpanded ${dir.base} property leaked at the repo root by a build target (Phase 26.3 WR-01);
+# /donkey/${dir.base}/ above only anchors the donkey/ subdirectory, not this root-level case.
+/${dir.base}/
+# compiled output of the manual (non-CI) checks
+client/manual-checks/**/out/
+
+# GSD local planning state (local-only, never committed on this branch)
+.planning/
+.gsd/

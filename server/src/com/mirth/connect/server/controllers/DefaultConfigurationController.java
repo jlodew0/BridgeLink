@@ -29,6 +29,7 @@ import java.io.Reader;
 import java.math.BigInteger;
 import java.net.URI;
 import java.nio.charset.Charset;
+import java.nio.charset.IllegalCharsetNameException;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.KeyStore;
@@ -105,6 +106,7 @@ import com.mirth.commons.encryption.Output;
 import com.mirth.connect.client.core.ControllerException;
 import com.mirth.connect.client.core.PropertiesConfigurationUtil;
 import com.mirth.connect.donkey.model.DatabaseConstants;
+import com.mirth.connect.donkey.server.channel.LogContext;
 import com.mirth.connect.donkey.server.data.DonkeyStatisticsUpdater;
 import com.mirth.connect.donkey.util.DonkeyElement;
 import com.mirth.connect.model.Channel;
@@ -131,6 +133,7 @@ import com.mirth.connect.server.tools.ClassPathResource;
 import com.mirth.connect.server.util.DatabaseUtil;
 import com.mirth.connect.server.util.PasswordRequirementsChecker;
 import com.mirth.connect.server.util.ResourceUtil;
+import com.mirth.connect.server.util.ServerSMTPIdentityCheck;
 import com.mirth.connect.server.util.SqlConfig;
 import com.mirth.connect.server.util.StatementLock;
 import com.mirth.connect.util.ChannelDependencyException;
@@ -138,6 +141,7 @@ import com.mirth.connect.util.ChannelDependencyGraph;
 import com.mirth.connect.util.ConfigurationProperty;
 import com.mirth.connect.util.ConnectionTestResponse;
 import com.mirth.connect.util.JavaScriptSharedUtil;
+import com.mirth.connect.util.KeystoreRegenerationResponse;
 import com.mirth.connect.util.MigrationUtil;
 import com.mirth.connect.util.MirthSSLUtil;
 
@@ -186,6 +190,7 @@ public class DefaultConfigurationController extends com.mirth.connect.server.con
     private static Digester digester = null;
 
     private static final String CHARSET = "ca.uhn.hl7v2.llp.charset";
+    private static final String DEFAULT_ENCODING_PROPERTY = "server.defaultencoding";
     private static final String PROPERTY_TEMP_DIR = "dir.tempdata";
     private static final String PROPERTY_APP_DATA_DIR = "dir.appdata";
     public static final String CONFIGURATION_MAP_PATH = "configurationmap.path";
@@ -195,6 +200,8 @@ public class DefaultConfigurationController extends com.mirth.connect.server.con
     private static final String HTTPS_SERVER_PROTOCOLS = "https.server.protocols";
     private static final String HTTPS_CIPHER_SUITES = "https.ciphersuites";
     private static final String STARTUP_DEPLOY = "server.startupdeploy";
+    private static final String LOG_CHANNEL_CONTEXT_ENABLED = "log.channelcontext.enabled";
+    private static final String LOG_ERROR_EVENT_ENABLED = "log.errorevent.enabled";
     private static final String API_BYPASSWORD = "server.api.bypassword";
     private static final String STATS_UPDATE_INTERVAL = "donkey.statsupdateinterval";
     private static final String RHINO_LANGUAGE_VERSION = "rhino.languageversion";
@@ -203,7 +210,12 @@ public class DefaultConfigurationController extends com.mirth.connect.server.con
     private static final String XSTREAM_ALLOW_TYPES = "xstream.allowtypes";
     private static final String XSTREAM_ALLOW_TYPE_HIERARCHIES = "xstream.allowtypehierarchies";
 
-    private static final String DEFAULT_STOREPASS = "81uWxplDtB";
+    private static final String[][] DEFAULT_KEYSTORE_PASSWORD_PAIRS = {
+        {"81uWxplDtB",   "81uWxplDtB" },   // Set A: original defaults (storepass == keypass)
+        {"nfHbaNFacIhQ", "tdW6edezNbmd"},   // Set B: alternate defaults
+    };
+
+    private boolean usingDefaultKeystorePassword = false;
 
     // singleton pattern
     private static com.mirth.connect.server.controllers.ConfigurationController instance = null;
@@ -287,8 +299,9 @@ public class DefaultConfigurationController extends com.mirth.connect.server.con
             baseDir = new File(ClassPathResource.getResourceURI("mirth.properties")).getParentFile().getParent();
             logger.debug("set base dir: " + baseDir);
 
-            if (mirthConfig.getString(CHARSET) != null) {
-                System.setProperty(CHARSET, mirthConfig.getString(CHARSET));
+            String defaultEncoding = resolveDefaultEncoding(mirthConfig.getString(DEFAULT_ENCODING_PROPERTY), mirthConfig.getString(CHARSET), logger);
+            if (defaultEncoding != null) {
+                System.setProperty(CHARSET, defaultEncoding);
             }
 
             // Default value is 72 hours (3 days), minimum is 1 minute
@@ -337,6 +350,16 @@ public class DefaultConfigurationController extends com.mirth.connect.server.con
             if (StringUtils.isNotBlank(deploy)) {
                 startupDeploy = Boolean.parseBoolean(deploy);
             }
+
+            /*
+             * Channel-aware logging toggles (opt-in; default false preserves legacy behavior).
+             * Both are read here and pushed into the donkey module's LogContext, which cannot read
+             * mirth.properties directly. LogContext is the single source of truth consulted by
+             * LogContext/ArrayAppender (channel context) and by DefaultEventController +
+             * DestinationConnector (error-event logging).
+             */
+            LogContext.setEnabled(mirthConfig.getBoolean(LOG_CHANNEL_CONTEXT_ENABLED, false));
+            LogContext.setErrorEventLoggingEnabled(mirthConfig.getBoolean(LOG_ERROR_EVENT_ENABLED, false));
 
             // Check for server GUID and generate a new one if it doesn't exist
             File serverIdFile = new File(getApplicationDataDir(), "server.id");
@@ -575,7 +598,9 @@ public class DefaultConfigurationController extends com.mirth.connect.server.con
     
     @Override
     public PublicServerSettings getPublicServerSettings() throws ControllerException {
-        return new PublicServerSettings(getServerSettings());
+        ServerSettings s = getServerSettings();
+        s.setKeystoreUsingDefaultPassword(isUsingDefaultKeystorePassword());
+        return new PublicServerSettings(s);
     }
 
     @Override
@@ -1251,7 +1276,7 @@ public class DefaultConfigurationController extends com.mirth.connect.server.con
                  * If a new keystore is being created, and the passwords are the defaults, then
                  * create new passwords.
                  */
-                if (Arrays.equals(keyStorePassword, DEFAULT_STOREPASS.toCharArray()) && Arrays.equals(keyPassword, DEFAULT_STOREPASS.toCharArray())) {
+                if (isDefaultKeystorePasswords(new String(keyStorePassword), new String(keyPassword))) {
                     String keyStorePasswordStr = generateNewPassword();
                     mirthConfig.setProperty("keystore.storepass", keyStorePasswordStr);
                     keyStorePassword = keyStorePasswordStr.toCharArray();
@@ -1266,6 +1291,10 @@ public class DefaultConfigurationController extends com.mirth.connect.server.con
                 keyStore.load(null, keyStorePassword);
                 logger.debug("keystore file not found, created new one");
             }
+
+            usingDefaultKeystorePassword = isDefaultKeystorePasswords(
+                    mirthConfig.getString("keystore.storepass"),
+                    mirthConfig.getString("keystore.keypass"));
 
             configureEncryption(provider, keyStore, keyPassword);
             generateDefaultCertificate(provider, keyStore, keyPassword);
@@ -1292,6 +1321,78 @@ public class DefaultConfigurationController extends com.mirth.connect.server.con
             builder.append(characters.charAt(random.nextInt(characters.length())));
         }
         return builder.toString();
+    }
+
+    /**
+     * Returns true if the given storepass/keypass match any known default password set.
+     */
+    private boolean isDefaultKeystorePasswords(String storepass, String keypass) {
+        if (storepass == null || keypass == null) {
+            return false;
+        }
+        for (String[] pair : DEFAULT_KEYSTORE_PASSWORD_PAIRS) {
+            if (storepass.equals(pair[0]) && keypass.equals(pair[1])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @Override
+    public boolean isUsingDefaultKeystorePassword() {
+        return usingDefaultKeystorePassword;
+    }
+
+    @Override
+    public synchronized KeystoreRegenerationResponse regenerateKeystorePassword() throws Exception {
+        String oldStorepass = mirthConfig.getString("keystore.storepass");
+        String oldKeypass = mirthConfig.getString("keystore.keypass");
+        if (!isDefaultKeystorePasswords(oldStorepass, oldKeypass)) {
+            logger.info("Keystore passwords are not default; regeneration skipped.");
+            return new KeystoreRegenerationResponse(KeystoreRegenerationResponse.Type.ALREADY_SECURE,
+                    "Keystore passwords are already set to non-default values. No changes were made.");
+        }
+
+        FileInputStream fis = null;
+        FileOutputStream fos = null;
+        try {
+            File keyStoreFile = new File(mirthConfig.getString("keystore.path"));
+
+            KeyStore keyStore = KeyStore.getInstance(mirthConfig.getString("keystore.type", "JCEKS"));
+            fis = new FileInputStream(keyStoreFile);
+            keyStore.load(fis, oldStorepass.toCharArray());
+            fis.close();
+            fis = null;
+
+            String newStorepass = generateNewPassword();
+            String newKeypass = generateNewPassword();
+
+            // Re-key every private key entry with the new key password
+            java.util.Enumeration<String> aliases = keyStore.aliases();
+            while (aliases.hasMoreElements()) {
+                String alias = aliases.nextElement();
+                if (keyStore.isKeyEntry(alias)) {
+                    java.security.Key key = keyStore.getKey(alias, oldKeypass.toCharArray());
+                    java.security.cert.Certificate[] chain = keyStore.getCertificateChain(alias);
+                    keyStore.setKeyEntry(alias, key, newKeypass.toCharArray(), chain);
+                }
+            }
+
+            fos = new FileOutputStream(keyStoreFile);
+            keyStore.store(fos, newStorepass.toCharArray());
+
+            mirthConfig.setProperty("keystore.storepass", newStorepass);
+            mirthConfig.setProperty("keystore.keypass", newKeypass);
+            saveMirthConfig();
+
+            usingDefaultKeystorePassword = false;
+            logger.info("Keystore passwords regenerated successfully.");
+            return new KeystoreRegenerationResponse(KeystoreRegenerationResponse.Type.REGENERATED,
+                    "Keystore passwords have been updated successfully. Please restart BridgeLink for the new keystore to take effect.");
+        } finally {
+            ResourceUtil.closeResourceQuietly(fis);
+            ResourceUtil.closeResourceQuietly(fos);
+        }
     }
 
     @Override
@@ -1642,6 +1743,8 @@ public class DefaultConfigurationController extends com.mirth.connect.server.con
         String username = properties.getProperty("username");
         String password = properties.getProperty("password");
         String to = properties.getProperty("toAddress");
+        String cc = properties.getProperty("ccAddress");
+        String bcc = properties.getProperty("bccAddress");
         String from = properties.getProperty("fromAddress");
 
         int port = -1;
@@ -1670,7 +1773,22 @@ public class DefaultConfigurationController extends com.mirth.connect.server.con
             email.setStartTLSEnabled(true);
         }
 
-        if (authentication) {
+        String authType = properties.getProperty("authType", authentication ? "BASIC" : "NONE");
+        if ("OAUTH".equals(authType)) {
+            String clientId = properties.getProperty("oAuthClientId", "");
+            String clientSecret = properties.getProperty("oAuthClientSecret", "");
+            String tokenUrl = properties.getProperty("oAuthTokenEndpointUrl", "");
+            String scope = properties.getProperty("oAuthScope", "");
+            com.mirth.connect.server.util.OAuthTokenManager tokenManager = new com.mirth.connect.server.util.OAuthTokenManager(tokenUrl, clientId, clientSecret, scope);
+            try {
+                String accessToken = tokenManager.getAccessToken();
+                email.setAuthentication(username, accessToken);
+            } catch (Exception e) {
+                return new ConnectionTestResponse(ConnectionTestResponse.Type.FAILURE, "OAuth token request failed: " + e.getMessage());
+            } finally {
+                tokenManager.shutdown();
+            }
+        } else if (authentication) {
             email.setAuthentication(username, password);
         }
 
@@ -1678,8 +1796,18 @@ public class DefaultConfigurationController extends com.mirth.connect.server.con
         com.mirth.connect.server.controllers.ConfigurationController configurationController = com.mirth.connect.server.controllers.ControllerFactory.getFactory().createConfigurationController();
         String protocols = properties.getProperty("protocols", StringUtils.join(MirthSSLUtil.getEnabledHttpsProtocols(configurationController.getHttpsClientProtocols()), ' '));
         String cipherSuites = properties.getProperty("cipherSuites", StringUtils.join(MirthSSLUtil.getEnabledHttpsCipherSuites(configurationController.getHttpsCipherSuites()), ' '));
+
+        // WebAdmin sends its unsaved checkbox value; other callers send none and get the stored setting
+        String checkServerIdentity = properties.getProperty(ServerSMTPIdentityCheck.TEST_EMAIL_PROPERTY);
+        boolean checkServerIdentityEnabled = checkServerIdentity != null ? Boolean.parseBoolean(checkServerIdentity) : ServerSMTPIdentityCheck.isEnabled(configurationController);
+        // Before the mail session is first created below, which is when the flag is read
+        ServerSMTPIdentityCheck.apply(email, encryption, checkServerIdentityEnabled);
+
         email.getMailSession().getProperties().setProperty("mail.smtp.ssl.protocols", protocols);
         email.getMailSession().getProperties().setProperty("mail.smtp.ssl.ciphersuites", cipherSuites);
+        if ("OAUTH".equals(authType)) {
+            email.getMailSession().getProperties().setProperty("mail.smtp.auth.mechanisms", "XOAUTH2");
+        }
 
         SSLSocketFactory socketFactory = (SSLSocketFactory) properties.get("socketFactory");
         if (socketFactory != null) {
@@ -1695,6 +1823,16 @@ public class DefaultConfigurationController extends com.mirth.connect.server.con
             for (String toAddress : StringUtils.split(to, ",")) {
                 email.addTo(toAddress);
             }
+            if (StringUtils.isNotBlank(cc)) {
+                for (String ccAddress : StringUtils.split(cc, ",")) {
+                    email.addCc(ccAddress);
+                }
+            }
+            if (StringUtils.isNotBlank(bcc)) {
+                for (String bccAddress : StringUtils.split(bcc, ",")) {
+                    email.addBcc(bccAddress);
+                }
+            }
 
             email.setFrom(from);
             email.setMsg("Receipt of this email confirms that mail originating from this BridgeLink Server is capable of reaching its intended destination.\n\nSMTP Configuration:\n- Host: " + host + "\n- Port: " + port);
@@ -1702,7 +1840,79 @@ public class DefaultConfigurationController extends com.mirth.connect.server.con
             email.send();
             return new ConnectionTestResponse(ConnectionTestResponse.Type.SUCCESS, "Sucessfully sent test email to: " + to);
         } catch (EmailException e) {
-            return new ConnectionTestResponse(ConnectionTestResponse.Type.FAILURE, e.getMessage());
+            logger.error("sendTestEmail failed", e);
+            StringBuilder message = new StringBuilder(e.getMessage());
+            Throwable cause = e.getCause();
+            while (cause != null) {
+                String causeMsg = cause.getMessage();
+                if (causeMsg != null && !causeMsg.equals(message.toString())) {
+                    // Truncate long server diagnostic payloads at [BeginDiagnosticData]
+                    int diagIdx = causeMsg.indexOf("[BeginDiagnosticData]");
+                    if (diagIdx > 0) {
+                        causeMsg = causeMsg.substring(0, diagIdx).trim();
+                    }
+                    // Cap total cause message at 300 characters
+                    if (causeMsg.length() > 300) {
+                        causeMsg = causeMsg.substring(0, 300) + "...";
+                    }
+                    message.append(" | ").append(cause.getClass().getSimpleName()).append(": ").append(causeMsg);
+                } else if (causeMsg == null) {
+                    message.append(" | ").append(cause.getClass().getName());
+                }
+                cause = cause.getCause();
+            }
+            return new ConnectionTestResponse(ConnectionTestResponse.Type.FAILURE, message.toString());
+        }
+    }
+
+    /**
+     * Resolves the server-wide default connector encoding for connectors set to DEFAULT_ENCODING.
+     * The public {@link #DEFAULT_ENCODING_PROPERTY} alias takes precedence over the legacy
+     * {@link #CHARSET} name. The chosen value is validated against the JVM's supported charsets; an
+     * unsupported or malformed value is logged at ERROR and rejected (returns null) rather than
+     * promoted, so a typo cannot make every DEFAULT_ENCODING connector fail per message. Returns null
+     * when nothing valid is configured, in which case DEFAULT_ENCODING keeps following the JVM
+     * platform default.
+     */
+    static String resolveDefaultEncoding(String aliasValue, String legacyValue, Logger logger) {
+        String alias = StringUtils.trimToNull(aliasValue);
+        String legacy = StringUtils.trimToNull(legacyValue);
+        String configured = alias != null ? alias : legacy;
+
+        if (configured == null) {
+            return null;
+        }
+
+        if (!isSupportedCharset(configured)) {
+            logger.error("Configured default connector encoding '" + configured + "' (" + DEFAULT_ENCODING_PROPERTY + " / " + CHARSET + ") is not a charset supported by this JVM; ignoring it. Connectors set to DEFAULT_ENCODING will use the JVM platform default (" + Charset.defaultCharset().name() + ").");
+            return null;
+        }
+
+        if (alias != null && legacy != null && !sameCharset(alias, legacy)) {
+            // ERROR, not WARN: the root logger ships at ERROR and this class has no explicit binding,
+            // so only ERROR reaches an operator — and a silent charset divergence between the two
+            // properties is exactly the misconfiguration worth surfacing.
+            logger.error("Both " + DEFAULT_ENCODING_PROPERTY + " and " + CHARSET + " are set to different charsets; using " + DEFAULT_ENCODING_PROPERTY + " ('" + alias + "') and ignoring " + CHARSET + " ('" + legacy + "').");
+        }
+
+        return configured;
+    }
+
+    private static boolean isSupportedCharset(String name) {
+        try {
+            return Charset.isSupported(name);
+        } catch (IllegalCharsetNameException e) {
+            // Illegal name (e.g. contains reserved characters) — treated as unsupported.
+            return false;
+        }
+    }
+
+    private static boolean sameCharset(String a, String b) {
+        try {
+            return Charset.forName(a).equals(Charset.forName(b));
+        } catch (IllegalArgumentException e) {
+            // Unresolvable name(s) (illegal or unsupported) — treat as different so it is surfaced.
+            return false;
         }
     }
 }

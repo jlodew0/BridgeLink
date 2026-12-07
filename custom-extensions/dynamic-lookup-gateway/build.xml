@@ -20,7 +20,7 @@
         <mkdir dir="${classes.dir}/client"/>
 
         <!-- Compile shared -->
-        <javac srcdir="shared" destdir="${classes.dir}/shared" includeantruntime="false">
+        <javac srcdir="shared" destdir="${classes.dir}/shared" includeantruntime="false" release="17">
             <classpath>
                 <fileset dir="${server.lib}" includes="**/*.jar"/>
                 <fileset dir="${client.lib}" includes="**/*.jar"/>
@@ -28,8 +28,8 @@
             </classpath>
         </javac>
 
-        <!-- Compile server -->
-        <javac srcdir="server" destdir="${classes.dir}/server" includeantruntime="false">
+        <!-- Compile server (main sources only — exclude test/java to avoid pulling in test deps) -->
+        <javac srcdir="server/src/main/java" destdir="${classes.dir}/server" includeantruntime="false" release="17">
             <classpath>
                 <pathelement path="${classes.dir}/shared"/>
                 <pathelement path="${server.classes.dir}"/>
@@ -40,7 +40,7 @@
         </javac>
 
         <!-- Compile client -->
-        <javac srcdir="client" destdir="${classes.dir}/client" includeantruntime="false">
+        <javac srcdir="client" destdir="${classes.dir}/client" includeantruntime="false" release="17">
             <classpath>
                 <pathelement path="${classes.dir}/shared"/>
                 <pathelement path="${client.classes.dir}"/>
@@ -82,48 +82,57 @@
 
     <!-- Sign all JAR files in dist -->
     <target name="patch-and-sign-jars">
-        <!-- Load Ant-Contrib for <for> and <retry> -->
+        <!-- Load Ant-Contrib for <for>, <if>, and <retry> -->
         <taskdef resource="net/sf/antcontrib/antlib.xml">
             <classpath>
                 <fileset dir="${server.lib}/ant" includes="ant-contrib*.jar"/>
             </classpath>
         </taskdef>
 
-        <echo message="Patching JAR manifests before signing..." />
+        <!-- Skip both steps when -Dskip.signing=true (official release: Windows EC2 signs instead) -->
+        <if>
+            <not><isset property="skip.signing"/></not>
+            <then>
+                <echo message="Patching JAR manifests before signing..." />
 
-        <for param="jarFile" parallel="true" threadCount="${manifest_thread_count}">
-            <fileset dir="${dist.dir}" includes="**/*.jar"/>
-            <sequential>
-                <!-- Inject Permissions/Codebase/Application-Name -->
-                <apply executable="jar">
-                    <arg value="umf" />
-                    <arg value="../../server/custom_manifest.mf" />
-                    <srcfile />
-                    <fileset file="@{jarFile}"/>
-                </apply>
-            </sequential>
-        </for>
+                <for param="jarFile" parallel="true" threadCount="${manifest_thread_count}">
+                    <fileset dir="${dist.dir}" includes="**/*.jar"/>
+                    <sequential>
+                        <!-- Inject Permissions/Codebase/Application-Name -->
+                        <apply executable="jar">
+                            <arg value="umf" />
+                            <arg value="../../server/custom_manifest.mf" />
+                            <srcfile />
+                            <fileset file="@{jarFile}"/>
+                        </apply>
+                    </sequential>
+                </for>
 
-        <echo message="Signing plugin JARs..."/>
+                <echo message="Signing plugin JARs..."/>
 
-        <for param="jarFile" parallel="true" threadCount="${signjar_thread_count}">
-            <fileset dir="${dist.dir}" includes="**/*.jar"/>
-            <sequential>
-                <retry retrycount="5" retrydelay="1000">
-                    <signjar jar="@{jarFile}"
-                             alias="${key.alias}"
-                             keystore="../../server/keystore.jks"
-                             storepass="${key.storepass}"
-                             keypass="${key.keypass}"
-                             storetype="${key.storetype}"
-                             tsaurl="http://timestamp.digicert.com"
-                             digestalg="SHA-256">
-                        <sysproperty key="jsse.enableSNIExtension" value="false"/>
-                        <sysproperty key="https.protocols" value="TLSv1.2,TLSv1.1"/>
-                    </signjar>
-                </retry>
-            </sequential>
-        </for>
+                <for param="jarFile" parallel="true" threadCount="${signjar_thread_count}">
+                    <fileset dir="${dist.dir}" includes="**/*.jar"/>
+                    <sequential>
+                        <retry retrycount="5" retrydelay="1000">
+                            <signjar jar="@{jarFile}"
+                                     alias="${key.alias}"
+                                     keystore="../../server/keystore.jks"
+                                     storepass="${key.storepass}"
+                                     keypass="${key.keypass}"
+                                     storetype="${key.storetype}"
+                                     tsaurl="http://timestamp.digicert.com"
+                                     digestalg="SHA-256">
+                                <sysproperty key="jsse.enableSNIExtension" value="false"/>
+                                <sysproperty key="https.protocols" value="TLSv1.2,TLSv1.1"/>
+                            </signjar>
+                        </retry>
+                    </sequential>
+                </for>
+            </then>
+            <else>
+                <echo message="[skip.signing=true] Skipping JAR signing — Windows EC2 will sign with DigiCert Keylocker" />
+            </else>
+        </if>
     </target>
 
     <!-- Copy built plugin to Mirth's setup/extensions directory -->
@@ -141,6 +150,79 @@
 
         <echo message="Installed plugin to ${server.setup.extensions}/${plugin.name}" />
         <echo message="Installed dynamic-lookup.properties to ${server.setup.conf}" />
+    </target>
+
+    <!-- ================================================================== -->
+    <!-- Test targets (IRT-1056: JUnit coverage improvement)                -->
+    <!-- ================================================================== -->
+
+    <property name="testlib.dir"      value="testlib"/>
+    <property name="test.src.dir"     value="server/src/test/java"/>
+    <property name="test.classes.dir" value="${build.dir}/test-classes"/>
+
+    <!-- JaCoCo classpath (reuse server's JaCoCo JARs) -->
+    <path id="jacoco.classpath.dlg">
+        <fileset dir="${server.lib}/ant">
+            <include name="org.jacoco.ant-0.8.15.jar"/>
+            <include name="org.jacoco.core-0.8.15.jar"/>
+            <include name="org.jacoco.report-0.8.15.jar"/>
+            <include name="org.jacoco.agent-0.8.15.jar"/>
+            <include name="asm-9.10.1.jar"/>
+            <include name="asm-tree-9.10.1.jar"/>
+            <include name="asm-commons-9.10.1.jar"/>
+        </fileset>
+    </path>
+    <taskdef uri="antlib:org.jacoco.ant"
+             resource="org/jacoco/ant/antlib.xml"
+             classpathref="jacoco.classpath.dlg"/>
+
+    <target name="test-compile" depends="compile">
+        <mkdir dir="${test.classes.dir}"/>
+        <javac srcdir="${test.src.dir}" destdir="${test.classes.dir}"
+               includeantruntime="false" release="17">
+            <classpath>
+                <fileset dir="${testlib.dir}"        includes="**/*.jar"/>
+                <fileset dir="${server.lib}"         includes="**/*.jar"/>
+                <fileset dir="${plugin.lib}"         includes="**/*.jar"/>
+                <pathelement path="${classes.dir}/shared"/>
+                <pathelement path="${classes.dir}/server"/>
+                <pathelement path="${server.classes.dir}"/>
+            </classpath>
+        </javac>
+    </target>
+
+    <target name="test-run" depends="test-compile">
+        <mkdir dir="junit-reports"/>
+        <mkdir dir="code-coverage-reports"/>
+        <jacoco:coverage destfile="code-coverage-reports/jacoco.exec"
+                         xmlns:jacoco="antlib:org.jacoco.ant"
+                         exclclassloader="sun.reflect.DelegatingClassLoader:javassist.Loader">
+            <junit haltonfailure="false" failureproperty="test.failed" errorproperty="test.failed" fork="true" forkmode="perTest">
+                <jvmarg value="--add-opens=java.base/java.util=ALL-UNNAMED"/>
+                <jvmarg value="--add-opens=java.base/java.lang=ALL-UNNAMED"/>
+                <classpath>
+                    <fileset dir="${testlib.dir}"        includes="**/*.jar"/>
+                    <fileset dir="${server.lib}"         includes="**/*.jar"/>
+                    <fileset dir="${plugin.lib}"         includes="**/*.jar"/>
+                    <pathelement path="${classes.dir}/shared"/>
+                    <pathelement path="${classes.dir}/server"/>
+                    <pathelement path="${server.classes.dir}"/>
+                    <pathelement path="${test.classes.dir}"/>
+                </classpath>
+                <formatter type="xml"/>
+                <batchtest todir="junit-reports">
+                    <fileset dir="${test.classes.dir}" includes="**/*Test.class"/>
+                </batchtest>
+            </junit>
+        </jacoco:coverage>
+        <junitreport todir="junit-reports">
+            <fileset dir="junit-reports">
+                <include name="TEST-*.xml"/>
+            </fileset>
+            <report format="frames" todir="junit-html"/>
+        </junitreport>
+
+        <fail if="test.failed" message="Unit tests failed - see junit-reports/"/>
     </target>
 
     <target name="build" depends="clean, jar">
@@ -169,6 +251,11 @@
     	</zip>
 
         <echo message="Built, signed, installed, and zipped ${plugin.name}"/>
+
+        <!-- Auto deploy if .env exists and DEPLOY_ENABLED=true -->
+        <exec executable="bash" dir="${basedir}" failonerror="false">
+            <arg value="deploy-mirth.sh"/>
+        </exec>
     </target>
 
 </project>

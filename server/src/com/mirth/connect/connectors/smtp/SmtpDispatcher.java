@@ -25,6 +25,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import com.mirth.connect.donkey.model.channel.ConnectorProperties;
 import com.mirth.connect.donkey.model.event.ConnectionStatusEventType;
+import com.mirth.connect.server.util.OAuthTokenManager;
 import com.mirth.connect.donkey.model.event.ErrorEventType;
 import com.mirth.connect.donkey.model.message.ConnectorMessage;
 import com.mirth.connect.donkey.model.message.Response;
@@ -33,6 +34,7 @@ import com.mirth.connect.donkey.model.message.attachment.AttachmentHandlerProvid
 import com.mirth.connect.donkey.server.ConnectorTaskException;
 import com.mirth.connect.donkey.server.channel.DestinationConnector;
 import com.mirth.connect.donkey.server.event.ConnectionStatusEvent;
+import com.mirth.connect.donkey.server.channel.LogContext;
 import com.mirth.connect.donkey.server.event.ErrorEvent;
 import com.mirth.connect.server.controllers.ConfigurationController;
 import com.mirth.connect.server.controllers.ControllerFactory;
@@ -50,6 +52,7 @@ public class SmtpDispatcher extends DestinationConnector {
 
     private SmtpConfiguration configuration = null;
     private String charsetEncoding;
+    private OAuthTokenManager oAuthTokenManager;
 
     @Override
     public void onDeploy() throws ConnectorTaskException {
@@ -71,10 +74,20 @@ public class SmtpDispatcher extends DestinationConnector {
 
         // TODO remove hardcoded HL7v2 reference?
         this.charsetEncoding = CharsetUtils.getEncoding(getConnectorProperties().getCharsetEncoding(), System.getProperty("ca.uhn.hl7v2.llp.charset"));
+
+        if ("OAUTH".equals(getConnectorProperties().getAuthType())) {
+            SmtpDispatcherProperties props = getConnectorProperties();
+            oAuthTokenManager = new OAuthTokenManager(props.getOAuthTokenEndpointUrl(), props.getOAuthClientId(), props.getOAuthClientSecret(), props.getOAuthScope());
+        }
     }
 
     @Override
-    public void onUndeploy() throws ConnectorTaskException {}
+    public void onUndeploy() throws ConnectorTaskException {
+        if (oAuthTokenManager != null) {
+            oAuthTokenManager.shutdown();
+            oAuthTokenManager = null;
+        }
+    }
 
     @Override
     public void onStart() throws ConnectorTaskException {}
@@ -96,7 +109,11 @@ public class SmtpDispatcher extends DestinationConnector {
         smtpDispatcherProperties.setLocalPort(replacer.replaceValues(smtpDispatcherProperties.getLocalPort(), connectorMessage));
         smtpDispatcherProperties.setTimeout(replacer.replaceValues(smtpDispatcherProperties.getTimeout(), connectorMessage));
 
-        if (smtpDispatcherProperties.isAuthentication()) {
+        String authType = smtpDispatcherProperties.getAuthType();
+        if ("OAUTH".equals(authType)) {
+            // Username may be templated; OAuth credentials (client_secret, token URL) are static — do not replace (FR-4.4)
+            smtpDispatcherProperties.setUsername(replacer.replaceValues(smtpDispatcherProperties.getUsername(), connectorMessage));
+        } else if ("BASIC".equals(authType) || smtpDispatcherProperties.isAuthentication()) {
             smtpDispatcherProperties.setUsername(replacer.replaceValues(smtpDispatcherProperties.getUsername(), connectorMessage));
             smtpDispatcherProperties.setPassword(replacer.replaceValues(smtpDispatcherProperties.getPassword(), connectorMessage));
         }
@@ -163,12 +180,19 @@ public class SmtpDispatcher extends DestinationConnector {
             // This has to be set before the authenticator because a session shouldn't be created yet
             configuration.configureEncryption(connectorProperties, email);
 
-            if (smtpDispatcherProperties.isAuthentication()) {
+            String authType = smtpDispatcherProperties.getAuthType();
+            if ("OAUTH".equals(authType)) {
+                String accessToken = oAuthTokenManager.getAccessToken();
+                email.setAuthentication(smtpDispatcherProperties.getUsername(), accessToken);
+            } else if ("BASIC".equals(authType) || smtpDispatcherProperties.isAuthentication()) {
                 email.setAuthentication(smtpDispatcherProperties.getUsername(), smtpDispatcherProperties.getPassword());
             }
 
             Properties mailProperties = email.getMailSession().getProperties();
             // These have to be set after the authenticator, so that a new mail session isn't created
+            if ("OAUTH".equals(authType)) {
+                mailProperties.setProperty("mail.smtp.auth.mechanisms", "XOAUTH2");
+            }
             configuration.configureMailProperties(mailProperties);
 
             if (smtpDispatcherProperties.isOverrideLocalBinding()) {
@@ -184,14 +208,16 @@ public class SmtpDispatcher extends DestinationConnector {
                 email.addTo(to);
             }
 
-            // Currently unused
-            for (String cc : StringUtils.split(smtpDispatcherProperties.getCc(), ",")) {
-                email.addCc(cc);
+            if (StringUtils.isNotBlank(smtpDispatcherProperties.getCc())) {
+                for (String cc : StringUtils.split(smtpDispatcherProperties.getCc(), ",")) {
+                    email.addCc(cc);
+                }
             }
 
-            // Currently unused
-            for (String bcc : StringUtils.split(smtpDispatcherProperties.getBcc(), ",")) {
-                email.addBcc(bcc);
+            if (StringUtils.isNotBlank(smtpDispatcherProperties.getBcc())) {
+                for (String bcc : StringUtils.split(smtpDispatcherProperties.getBcc(), ",")) {
+                    email.addBcc(bcc);
+                }
             }
 
             // Currently unused
@@ -254,6 +280,9 @@ public class SmtpDispatcher extends DestinationConnector {
             responseStatus = Status.SENT;
             responseStatusMessage = "Email sent successfully.";
         } catch (Exception e) {
+            if (LogContext.isErrorEventLoggingEnabled()) {
+                logger.error("Error sending email message", e);
+            }
             eventController.dispatchEvent(new ErrorEvent(getChannelId(), getMetaDataId(), connectorMessage.getMessageId(), ErrorEventType.DESTINATION_CONNECTOR, getDestinationName(), connectorProperties.getName(), "Error sending email message", e));
             responseStatusMessage = ErrorMessageBuilder.buildErrorResponse("Error sending email message", e);
             responseError = ErrorMessageBuilder.buildErrorMessage(connectorProperties.getName(), "Error sending email message", e);

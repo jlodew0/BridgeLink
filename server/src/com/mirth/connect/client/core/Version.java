@@ -86,8 +86,14 @@ public enum Version {
 
     v4_5_4("4.5.4"), //BridgeLink
     v4_6_0("4.6.0"),//BridgeLink
-    v4_6_1("4.6.1");//BridgeLink
-    
+    v4_6_1("4.6.1"), //BridgeLink
+    v26_3_0("26.3.0"), //BridgeLink — SMTP OAuth
+    v26_3_1("26.3.1"), //BridgeLink
+    v26_6_0("26.6.0"), //BridgeLink
+    v26_6_1("26.6.1"), //BridgeLink
+    v26_9_0("26.9.0"), //BridgeLink - mssql-jdbc CVE / jTDS removal (CVE-04)
+    v26_12_0("26.12.0"); //BridgeLink
+
     // @formatter:on
 
     private String schemaVersion;
